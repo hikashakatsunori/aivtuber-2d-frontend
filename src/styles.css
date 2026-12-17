@@ -127,12 +127,6 @@ body {
 #controls button:nth-child(8) {
   animation-delay: 0.32s;
 }
-#controls button:nth-child(9) {
-  animation-delay: 0.36s;
-}
-#controls button:nth-child(10) {
-  animation-delay: 0.4s;
-}
 
 @keyframes btn-in {
   from {
@@ -182,9 +176,6 @@ body {
 }
 #btn-track:hover svg {
   transform: translate(2px, -3px);
-}
-#btn-model:hover svg {
-  transform: rotate(140deg);
 }
 #btn-bigger:hover svg {
   transform: scale(1.25);
@@ -383,104 +374,3 @@ body {
   display: block;
 }
 
-/* ------------------------------------------------------------- emote panel --- */
-/* Faces-and-moves popover off the toolbar's emote button: two labeled
-   sections of plain-text buttons (tooltips carry the exact action
-   names — no glyph guessing). The ACTIVE face shows a filled pressed
-   state (.pressed = persistent selection); a currently-PLAYING move
-   shows a distinct outlined pulse (.playing = transient action) so the
-   two meanings are visually separable. */
-
-#emote-panel {
-  position: absolute;
-  z-index: 11;
-  display: none;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px;
-  border-radius: 14px;
-  background: var(--claude-surface);
-  border: 1px solid var(--claude-border);
-  box-shadow: var(--shadow-float);
-  backdrop-filter: blur(14px) saturate(1.25);
-}
-
-#emote-panel.open {
-  display: flex;
-  animation: toolbar-in 0.22s var(--ease-out);
-}
-
-#emote-panel .ep-section-label {
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--claude-ink-soft);
-  padding: 2px 4px 0;
-}
-
-#emote-panel .ep-faces,
-#emote-panel .ep-moves {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(56px, 1fr));
-  gap: 4px;
-}
-
-#emote-panel button {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 26px;
-  padding: 2px 6px;
-  border: none;
-  border-radius: 9px;
-  background: transparent;
-  color: var(--claude-ink);
-  font-size: 11px;
-  line-height: 1.2;
-  cursor: pointer;
-  transition:
-    background 0.15s ease,
-    color 0.15s ease,
-    transform 0.18s var(--spring);
-}
-
-#emote-panel button:hover {
-  background: var(--claude-surface-hover);
-  color: var(--claude-accent-deep);
-  transform: scale(1.06);
-}
-
-#emote-panel button:active {
-  transform: scale(0.94);
-  transition-duration: 0.06s;
-}
-
-#emote-panel button.pressed {
-  background: var(--claude-accent);
-  color: #fff;
-}
-
-/* Currently-PLAYING move: outlined pulse — a transient action, distinct
-   from the filled "selected face" (.pressed) so a user can tell "this
-   face is active" from "this move is running right now". */
-#emote-panel button.playing {
-  background: transparent;
-  color: var(--claude-accent-deep);
-  box-shadow: inset 0 0 0 1.5px var(--claude-accent);
-  animation: move-playing 0.9s ease-in-out infinite;
-}
-
-@keyframes move-playing {
-  0%,
-  100% {
-    box-shadow:
-      inset 0 0 0 1.5px var(--claude-accent),
-      0 0 0 0 var(--claude-accent-glow);
-  }
-  50% {
-    box-shadow:
-      inset 0 0 0 1.5px var(--claude-accent),
-      0 0 8px 2px var(--claude-accent-glow);
-  }
-}

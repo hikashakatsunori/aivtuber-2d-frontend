@@ -14,10 +14,10 @@ contextBridge.exposeInMainWorld('overlay', {
   /** Multistream chat panel (separate window) show/hide. */
   toggleChat: () => ipcRenderer.invoke('overlay:toggle-chat'),
   getState: () => ipcRenderer.invoke('overlay:get-state'),
-  setModel: (rel) => ipcRenderer.invoke('overlay:set-model', rel),
   /** Fallback physics discovery: list *.physics3.json files in a model's
-   * folder (rel path) so the renderer can fall back when a model3.json
-   * lacks a FileReferences.Physics entry. Empty array when none. */
+   * folder, relative to that folder, so the renderer can resolve them via
+   * settings.resolveURL when a model3.json lacks a Physics entry. Empty
+   * array when none. */
   findPhysics: (rel) => ipcRenderer.invoke('overlay:find-physics', rel),
   /** Persist the character size multiplier (bigger/smaller buttons) so it
    * survives app restarts. Returns the clamped value. */
@@ -37,11 +37,6 @@ contextBridge.exposeInMainWorld('overlay', {
     const listener = (_e, payload) => cb(payload);
     ipcRenderer.on('overlay:state-changed', listener);
     return () => ipcRenderer.removeListener('overlay:state-changed', listener);
-  },
-  onModelChanged: (cb) => {
-    const listener = (_e, payload) => cb(payload);
-    ipcRenderer.on('overlay:model-changed', listener);
-    return () => ipcRenderer.removeListener('overlay:model-changed', listener);
   },
 
   /** Global cursor position (window-relative), streamed while the pointer

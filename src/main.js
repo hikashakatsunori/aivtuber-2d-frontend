@@ -10,7 +10,6 @@ import {
   createIcons,
   Pin,
   PinOff,
-  RefreshCw,
   Plus,
   Minus,
   X,
@@ -19,11 +18,8 @@ import {
   ScanBox,
   PersonStanding,
   MessageCircleHeart,
-  Smile,
 } from 'lucide';
 import { IdleDriver } from './idle.js';
-import { ChoreoEngine, CHOREO_KEYS } from './choreo.js';
-import { SecondaryLayer } from './secondary.js';
 import { setupOverlay } from './overlay.js';
 import { setupEditMode } from './edit-mode.js';
 
@@ -31,7 +27,6 @@ createIcons({
   icons: {
     Pin,
     PinOff,
-    RefreshCw,
     Plus,
     Minus,
     X,
@@ -40,7 +35,6 @@ createIcons({
     ScanBox,
     PersonStanding,
     MessageCircleHeart,
-    Smile,
   },
 });
 
@@ -101,14 +95,10 @@ const stage = new PIXI.Container();
 app.stage.addChild(stage);
 
 const state = {
-  models: [],
-  current: null, // rel path of the loaded model
   model: null, // Live2DModel instance
   rig: null, // Container carrying the fitted position/scale
   unitBounds: null, // model bounds at unit scale (measured once per load)
   idle: null, // IdleDriver
-  choreo: null, // ChoreoEngine (authored animation, rebuilt per model)
-  secondary: null, // SecondaryLayer (ears/hair/skirt, post-physics)
   scaleMul: 1,
   trackMouse: true, // whether the gaze follows the global cursor
   charRect: null, // screen-space character rect for hit-testing (per frame)
@@ -163,8 +153,6 @@ function ensureUnitBounds() {
     width,
     height,
   };
-  const entry = modelCache.get(state.current);
-  if (entry) entry.unitBounds = state.unitBounds;
   applyRestTransform();
   return true;
 }
@@ -369,17 +357,8 @@ function updateCharacterRect() {
 }
 
 /* -------------------------------------------------------------- loading --- */
-// Models are parsed ONCE and kept resident in memory (modelCache): switching
-// characters or restarting never re-downloads/re-parses — the Live2DModel
-// (meshes, textures, GPU buffers) is simply re-attached, which is instant.
-// After boot the remaining models are preloaded in the background so every
-// switch is a zero-latency attach. This is what keeps the companion
-// realtime-responsive.
 
-const MODEL_CACHE_MAX = 4; // resident models before the oldest is evicted
-const modelCache = new Map(); // rel -> { model, unitBounds }
-
-/** Parse + prepare a Live2D model once: rig registration and bounds.
+/** Parse + prepare the Live2D model: idle-motion setup and physics fallback.
  * Post-load physics fallback: when the model3.json has no
  * FileReferences.Physics entry (so the runtime loaded none), fetch the
  * first *.physics3.json in the model folder (main-process IPC scan) and
@@ -387,25 +366,34 @@ const modelCache = new Map(); // rel -> { model, unitBounds }
  * CubismPhysics.create the runtime itself uses, every group instantiated,
  * nothing filtered. */
 async function buildModel(url, rel) {
+  // Do NOT override `idleMotionGroup`: pixi-live2d-display defaults to the
+  // standard Cubism group name "Idle". Overriding it with lowercase "idle"
+  // broke auto-idle/preload for every model whose model3.json uses "Idle".
   const model = await Live2DModel.from(url, {
     autoInteract: false, // pointer interactions are owned by the overlay
     autoUpdate: false, // the render loop drives updates (single ticker)
-    motionPreload: 'IDLE', // the idle group (auto-idle material) preloads
-    idleMotionGroup: 'idle', // our registered group name (framework
-    // default is "Idle" with a capital I — the lookup is case-sensitive)
+    // Preload every motion group (Idle + TapBody for Hiyori) so switching
+    // motions and tap reactions never wait on a network load.
+    motionPreload: 'ALL',
   });
+  patchMotionManager(model);
+  configureIdleMotionGroup(model, rel);
   const im = model.internalModel;
-  if (im && !im.physics && !im.settings?.json?.FileReferences?.Physics) {
+  if (im && !im.physics) {
     try {
       const found = await window.overlay?.findPhysics?.(rel);
       if (found && found.length) {
+        // Names returned by find-physics are relative to the model folder,
+        // matching settings.resolveURL's base (the model3.json directory).
         const res = await fetch(im.settings.resolveURL(found[0]));
         if (res.ok) {
           const data = await res.json();
           im.physics = CubismPhysics.create(data);
           console.log(
-            `[physics] ${rel}: no FileReferences.Physics — fallback loaded ${found[0]} (${data.PhysicsSettings?.length ?? 0} groups)`,
+            `[physics] ${rel}: no loaded physics — fallback loaded ${found[0]} (${data.PhysicsSettings?.length ?? 0} groups)`,
           );
+        } else {
+          console.warn(`[physics] ${rel}: fallback ${found[0]} returned HTTP ${res.status}`);
         }
       } else {
         console.log(`[physics] no physics for ${rel}`);
@@ -414,117 +402,72 @@ async function buildModel(url, rel) {
       console.warn(`[physics] ${rel}: fallback load failed:`, err?.message ?? err);
     }
   }
-  return { model, unitBounds: null };
+  return model;
 }
 
-/** Keep the cache bounded; never evict the model currently on stage. */
-function cacheModel(rel, entry) {
-  modelCache.set(rel, entry);
-  if (modelCache.size > MODEL_CACHE_MAX) {
-    for (const [key, value] of modelCache) {
-      if (modelCache.size <= MODEL_CACHE_MAX) break;
-      if (key === state.current) continue;
-      modelCache.delete(key);
-      value.model.destroy();
-      console.log(`[vtuber] evicted cached model: ${key}`);
+/** pixi-live2d-display 0.4.0 calls `queueManager.stopAllMotions()` inside
+ * `_startMotion`, which kills the outgoing motion instantly before the new
+ * one starts — so the SDK's built-in fade-out/fade-in crossfade never runs
+ * and motion changes snap/cut. The queue manager's own `startMotion()` already
+ * marks all existing entries for fade-out (`setFadeOut`); removing the
+ * stopAllMotions call restores the real Cubism crossfade between motions
+ * (Idle -> Idle and Idle <-> TapBody). */
+function patchMotionManager(model) {
+  const mm = model.internalModel?.motionManager;
+  if (!mm || mm.__vtuberFadePatched) return;
+  mm.__vtuberFadePatched = true;
+  mm._startMotion = function (motion, onFinish) {
+    motion.setFinishedMotionHandler(onFinish);
+    return this.queueManager.startMotion(motion, false, performance.now());
+  };
+}
+
+/** Resolve the model's idle motion group case-insensitively ("Idle" is the
+ * Cubism convention, but some rigs author lowercase "idle"). The framework
+ * only auto-plays/preloads motions from `motionManager.groups.idle`, and the
+ * lookup is case-sensitive, so a mismatch silently disables authored idle
+ * animations. */
+function configureIdleMotionGroup(model, rel) {
+  const mm = model.internalModel?.motionManager;
+  const defs = mm?.definitions;
+  if (!mm || !defs) return;
+  const keys = Object.keys(defs);
+  if (!keys.length) return;
+  const current = mm.groups?.idle ?? 'Idle';
+  const idleGroup = keys.includes(current)
+    ? current
+    : keys.find((group) => group.toLowerCase() === 'idle');
+  if (!idleGroup) {
+    console.log(`[vtuber] ${rel}: no idle motion group (groups: ${keys.join(', ')})`);
+    return;
+  }
+  if (mm.groups.idle !== idleGroup) {
+    mm.groups.idle = idleGroup;
+    // setupMotions ran in the manager constructor before this correction;
+    // preload the real idle group so the first auto-idle starts instantly.
+    for (let i = 0; i < (defs[idleGroup]?.length ?? 0); i++) {
+      Promise.resolve(mm.loadMotion(idleGroup, i)).catch(() => {});
     }
   }
+  console.log(
+    `[vtuber] ${rel}: idle motion group "${idleGroup}" (${defs[idleGroup]?.length ?? 0} motion(s))`,
+  );
 }
 
-// In-flight builds, deduplicated by rel path: a tray switch/double-click can
-// request a model that the background preload is already parsing, and two
-// parallel buildModel runs for the same file would leave one full model
-// (GPU buffers, textures) unreachable and never disposed.
-const modelBuilds = new Map(); // rel -> Promise<entry>
-
-function buildModelOnce(url, rel) {
-  let build = modelBuilds.get(rel);
-  if (!build) {
-    build = buildModel(url, rel).finally(() => modelBuilds.delete(rel));
-    modelBuilds.set(rel, build);
-  }
-  return build;
-}
-
-// Monotonic switch counter: a slow build must not attach its model after a
-// NEWER switch has already been requested (last request wins, not last build).
-let loadToken = 0;
-
-/** Fetch + parse the per-model choreo-config.json (beside the model3.json)
- * — the shared config source for the choreo engine's signMap, the tail
- * idle hold, and the secondary layer's scale/sign/whip timing. Missing
- * file or parse failure returns {} (every consumer defaults sanely). */
-async function loadChoreoConfig(rel, im) {
-  try {
-    const settings = im?.settings;
-    if (!settings) return {};
-    const res = await fetch(settings.resolveURL('choreo-config.json'));
-    if (res.ok) return await res.json();
-  } catch {
-    /* no config — defaults stand */
-  }
-  return {};
-}
-
-/** Attach a (cached) Live2D model to the stage and rebuild the idle driver
- * for it. */
-async function attachModel(entry, rel) {
-  const { model } = entry;
-  if (state.model === model) return;
-
-  // Detach the previous model — it stays warm in the cache for instant reuse.
-  if (state.model) {
-    state.idle?.destroy();
-    state.idle = null;
-    state.secondary?.destroy();
-    state.secondary = null;
-    state.choreo?.destroy();
-    state.choreo = null;
-    state.rig.removeChildren();
-  }
+/** Attach the Live2D model to the stage and create its idle driver. */
+function attachModel(model, rel) {
   // The rig carries the fitted position/scale; the model inside it is
   // anchored at her feet — whole-body idle animations (sways, rises) pivot
-  // the rig transform around that anchor. Built once and reused across
-  // model switches.
+  // the rig transform around that anchor.
   state.rig = stage;
-
   state.model = model;
-  state.current = rel;
-  state.unitBounds = entry.unitBounds || null;
+  state.unitBounds = null;
   applyRestTransform();
   state.rig.addChild(model);
   fitModel();
 
   state.idle = new IdleDriver(model);
   state.idle.setTrackMouse(state.trackMouse);
-  // Secondary-language layer (ears/hair/skirt, post-physics additive):
-  // created per attach from the model's own core, configured from the
-  // same choreo-config.json the choreo engine reads (scale/signs/
-  // whip timing), then handed to the driver — its clock advances in
-  // the driver's applyFrame and its writes land in the pipeline
-  // wrapper's post-physics slot.
-  {
-    const im = model.internalModel;
-    if (im?.coreModel) {
-      const cfg = await loadChoreoConfig(rel, im);
-      // A model switch that landed in the await window above must not
-      // bind this layer/engine onto the OTHER model's driver: the last
-      // resolver would otherwise wire a stale pair. Bail and let the
-      // newer attach own the slot.
-      if (state.model !== model) return;
-      state.secondary = new SecondaryLayer(im.coreModel, cfg);
-      state.idle.setSecondary(state.secondary);
-    } else {
-      state.secondary = null;
-    }
-  }
-
-  // The authored-animation engine: aliases, signMap, physics-ownership
-  // guard and track library are (re)resolved per model — a reload or
-  // switch gets a fresh engine bound to the new rig.
-  state.choreo = new ChoreoEngine(model, rel);
-  state.choreo.secondary = state.secondary; // secondary-event dispatch target
-  state.idle.setChoreo(state.choreo);
   fitModel(); // pick up the eye-screen estimate now that the driver exists
 
   // If the bounds weren't measurable yet, keep retrying the fit over the
@@ -534,7 +477,6 @@ async function attachModel(entry, rel) {
   if (!state.unitBounds) {
     let attempts = 0;
     const retryFit = () => {
-      if (state.model !== model) return; // a newer model replaced this one
       fitModel();
       if (!state.unitBounds) {
         if (++attempts < 240) {
@@ -555,65 +497,14 @@ async function attachModel(entry, rel) {
   );
 }
 
-async function loadModel(url, rel, token) {
-  let entry = modelCache.get(rel);
-  if (entry) {
-    console.log(`[vtuber] attaching resident model: ${rel}`);
-  } else {
-    console.log(`[vtuber] loading model: ${rel}`);
-    entry = await buildModelOnce(url, rel);
-    cacheModel(rel, entry);
-  }
-  if (token !== loadToken) return; // a newer switch superseded this load
-  await attachModel(entry, rel);
-}
-
-/** Warm the cache with every remaining model, one at a time in the
- * background — after this, any tray switch is an instant attach. */
-async function preloadAllModels() {
-  for (const m of state.models) {
-    if (modelCache.has(m.rel)) continue;
-    try {
-      const entry = await buildModelOnce(modelUrlFor(m.rel), m.rel);
-      if (!modelCache.has(m.rel)) cacheModel(m.rel, entry);
-      console.log(`[vtuber] preloaded model: ${m.rel}`);
-    } catch (err) {
-      console.warn(`[vtuber] preload failed for ${m.rel}:`, err);
-    }
-  }
-}
-
-async function switchModel(rel) {
-  if (rel === state.current) return;
-  // A tray switch can arrive before boot has populated the model list.
-  if (!state.models.length) {
-    try {
-      const s = await window.overlay.getState();
-      state.models = s.models;
-    } catch {
-      /* fall through — the check below will reject unknown models */
-    }
-  }
-  if (!state.models.some((m) => m.rel === rel)) return;
-  const token = ++loadToken;
+async function loadModel(url, rel) {
+  console.log(`[vtuber] loading model: ${rel}`);
   try {
-    await loadModel(modelUrlFor(rel), rel, token);
+    const model = await buildModel(url, rel);
+    attachModel(model, rel);
   } catch (err) {
     console.error('[vtuber] failed to load model:', err);
   }
-}
-
-function cycleModel() {
-  if (!state.models.length) return;
-  const i = state.models.findIndex((m) => m.rel === state.current);
-  const next = state.models[(i + 1) % state.models.length];
-  // Go through the main process so tray state + persistence stay in sync;
-  // the model is swapped when the change event comes back.
-  window.overlay.setModel(next.rel);
-}
-
-function modelUrlFor(rel) {
-  return `vtuber-model://local/${rel.split('/').map(encodeURIComponent).join('/')}`;
 }
 
 /* ------------------------------------------------------- overlay wiring --- */
@@ -708,12 +599,12 @@ app.ticker.add(() => {
       // ticker feeds it deltaMS). Passing seconds made physics run 1000× too
       // slow — every hair/cloth sway chain was effectively frozen.
       state.model.update(delta * 1000);
-      // Whole-body offsets (hop rise/dip + choreo rigDx nudge): re-applied
-      // from the fitted feet anchor every frame so they never accumulate or
-      // fight the fit clamps (dy+ = up, dx+ = right on screen).
+      // Whole-body offset (breathing bob and poke hop rise/dip): re-applied
+      // from the fitted feet anchor every frame so it never accumulates or
+      // fights the fit clamps (dy+ = up on screen).
       if (lastFitGeometry) {
         state.rig.position.set(
-          lastFitGeometry.feetX + (state.idle?.poseDx || 0),
+          lastFitGeometry.feetX,
           lastFitGeometry.feetY - (state.idle?.poseDy || 0),
         );
       }
@@ -725,9 +616,6 @@ app.ticker.add(() => {
   }
   app.render();
   updateCharacterRect();
-  // Keep the emote panel's active-face / playing-move highlights live
-  // (no-op when the panel is closed).
-  refreshEmotePressed();
 });
 
 // Refit whenever the window/canvas changes size. Fit immediately, then again
@@ -760,12 +648,18 @@ window.overlay.onStateChanged(({ trackMouse, editMode }) => {
 setupOverlay({
   getCharacterRect: () => state.charRect,
   overEditUI: (x, y) => editUI.isOver(x, y),
-  onCycleModel: cycleModel,
   onPoke: () => {
-    // A poke = body reaction ONLY (hop/rock via the poke channel — no
-    // face writes, no icon, no expression change; poke reactions were
-    // stripped to their body-only form).
-    state.idle?.poke();
+    // Prefer the model's own authored tap reaction (Hiyori's TapBody): it
+    // crossfades in over the current Idle motion. Re-triggering mid-TapBody
+    // restarts it with a crossfade so rapid clicks always feel responsive.
+    // Models without a TapBody group fall back to the procedural poke.
+    const mm = state.model?.internalModel?.motionManager;
+    if (state.model && mm?.definitions?.TapBody?.length) {
+      if (mm.state.currentGroup === 'TapBody') mm.state.complete();
+      Promise.resolve(state.model.motion('TapBody', 0, 2)).catch(() => {});
+    } else {
+      state.idle?.poke();
+    }
   },
   onDoubleTap: () => state.idle?.dblGiggle(),
   onScale: (factor) => {
@@ -777,224 +671,9 @@ setupOverlay({
   },
 });
 
-window.overlay.onModelChanged(({ rel }) => switchModel(rel));
-
-/* --------------------------------------------------- expression+move panel ---
- * Popover off the toolbar's emote button. TWO sections, both calling the
- * SAME code paths as the keyboard map (single source of truth):
- *   Faces  — one button per .exp3 expression; click = setExpression;
- *            clicking the ACTIVE face again = normal.
- *   Moves  — choreo one-shots (nod/shake/look-back).
- * No icons anywhere: buttons are plain text labels, tooltips carry the
- * exact action names. The panel stays OPEN across picks (a face picker
- * that closes after every pick makes comparisons impossible); it closes
- * on any click outside it or the opener.
- * Part of the interactive surface (overlay.js overEmotePanel).
- */
-// Assigned by the panel block below; the render loop calls it each frame so
-// the active-face and currently-playing-move highlights stay live (a one-shot
-// move un-highlights the moment it retires, without waiting for the next
-// click). No-op when the panel is closed.
-let refreshEmotePressed = () => {};
-{
-  const emoteBtn = document.getElementById('btn-emote');
-  const panel = document.getElementById('emote-panel');
-  const faces = panel.querySelector('.ep-faces');
-  const moves = panel.querySelector('.ep-moves');
-
-  // Faces: one button per expression, in library order. normal has no
-  // keyboard key — it is reachable by re-clicking the active face.
-  // Every face registered in model3.json needs an entry here, or it loads
-  // but is unreachable (that was the devil/wink-left gap: both were
-  // registered and parsed, yet had no panel button and no key, so
-  // EXPRESSION_SECONDARY.devil was dead config as well).
-  const FACE_ORDER = [
-    'normal',
-    'smile',
-    'angry',
-    'sad',
-    'embarrassed',
-    'sleepy',
-    'love',
-    'look-left',
-    'look-right',
-    'wink-left',
-    'devil',
-  ];
-  const faceButtons = new Map();
-  for (const name of FACE_ORDER) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'ep-face';
-    btn.dataset.expression = name;
-    btn.setAttribute('aria-pressed', 'false'); // toggled in refreshPressed
-    btn.textContent = name;
-    btn.title = name === 'normal' ? 'normal (reset face)' : name;
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      // Re-clicking the active face = normal; otherwise swap to it.
-      const active = currentExpressionName();
-      setExpressionByName(active === name && name !== 'normal' ? 'normal' : name);
-      refreshPressed();
-    });
-    faces.appendChild(btn);
-    faceButtons.set(name, btn);
-  }
-
-  // Moves: choreo one-shots. All through the same helpers the keyboard uses.
-  const MOVE_ORDER = ['nod-yes', 'shake-no', 'look-back'];
-  const moveButtons = new Map();
-  for (const name of MOVE_ORDER) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'ep-move';
-    btn.dataset.choreo = name;
-    btn.setAttribute('aria-pressed', 'false'); // toggled in refreshPressed
-    btn.textContent = name;
-    btn.title = name;
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      state.choreo?.play(name);
-      refreshPressed();
-    });
-    moves.appendChild(btn);
-    moveButtons.set(name, btn);
-  }
-
-  // Pressed states + ARIA: the ACTIVE face (expression) is a persistent
-  // selection (.pressed, filled accent); the currently-PLAYING move is a
-  // transient action (.playing, outlined pulse) so the two read differently.
-  // Both keep aria-pressed in sync so the state is machine-readable.
-  function refreshPressed() {
-    if (!panel.classList.contains('open')) return;
-    const active = currentExpressionName();
-    for (const [name, btn] of faceButtons) {
-      const on = name === active;
-      btn.classList.toggle('pressed', on);
-      btn.setAttribute('aria-pressed', String(on));
-    }
-    const playing = state.choreo?.active?.name ?? null;
-    for (const [name, btn] of moveButtons) {
-      const on = name === playing;
-      btn.classList.toggle('playing', on);
-      btn.setAttribute('aria-pressed', String(on));
-    }
-  }
-  refreshEmotePressed = refreshPressed;
-
-  function positionPanel() {
-    // Anchor to the toolbar's left edge, aligned with the button row.
-    const btn = emoteBtn.getBoundingClientRect();
-    const winW = window.innerWidth;
-    panel.style.right = `${Math.max(8, winW - btn.left + 10)}px`;
-    panel.style.top = `${btn.top}px`;
-  }
-
-  function openPanel() {
-    positionPanel();
-    // Add 'open' BEFORE refreshPressed: refreshPressed early-returns while
-    // the panel is closed, so this ordering applies the highlight/ARIA on
-    // the very first frame instead of one render tick later.
-    panel.classList.add('open');
-    refreshPressed();
-    emoteBtn.classList.add('active');
-  }
-  function closePanel() {
-    panel.classList.remove('open');
-    emoteBtn.classList.remove('active');
-  }
-  function togglePanel() {
-    if (panel.classList.contains('open')) closePanel();
-    else openPanel();
-  }
-
-  emoteBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    togglePanel();
-  });
-  // Any click outside the panel (and not on its opener) closes it.
-  window.addEventListener('click', (e) => {
-    if (!panel.classList.contains('open')) return;
-    if (e.target instanceof Element && (panel.contains(e.target) || e.target.closest('#btn-emote')))
-      return;
-    closePanel();
-  });
-  // Keep it positioned with the toolbar on resizes.
-  window.addEventListener('resize', () => {
-    if (panel.classList.contains('open')) positionPanel();
-  });
-}
-
-/* ------------------------------------------------- expression keying ---
- * Q..] swap .exp3 faces through the pixi expression manager (0.4 s
- * crossfades come from the files' FadeIn/FadeOut). ] = normal = the
- * default (empty) face, i.e. a full reset. Every registered face has a
- * key here — a face with a panel button but no key is only half-wired.
- */
-const EXPRESSION_KEYS = {
-  q: 'smile',
-  e: 'angry',
-  r: 'sad',
-  u: 'embarrassed',
-  i: 'love',
-  o: 'wink-left',
-  p: 'devil',
-  '[': 'sleepy',
-  ']': 'normal',
-};
-
-function setExpressionByName(name) {
-  const em = state.model?.internalModel?.motionManager?.expressionManager;
-  if (!em) return false;
-  if (name === 'normal') {
-    em.resetExpression();
-    // SDK bookkeeping bug defense: resetExpression() swaps the QUEUE to
-    // the default (empty) motion but leaves `currentExpression` pointing
-    // at the PREVIOUS face. The stale pointer makes the NEXT
-    // setExpression(<that same face>) trip its same-index guard and
-    // silently no-op — the "icon over a neutral face" class of bug (the
-    // face looks reset, but re-picking the same face does nothing).
-    // Restore the invariant: current === default after a reset.
-    em.currentExpression = em.defaultExpression;
-    return true;
-  }
-  const idx = em.getExpressionIndex(name);
-  if (idx < 0) return false;
-  const p = em.setExpression(idx);
-  if (p?.catch) p.catch(() => {});
-  return true;
-}
-
-function currentExpressionName() {
-  const em = state.model?.internalModel?.motionManager?.expressionManager;
-  if (!em) return null;
-  const cur = em.currentExpression;
-  if (!cur || cur === em.defaultExpression) return 'normal';
-  const idx = em.expressions.indexOf(cur);
-  if (idx < 0) return null;
-  return em.definitions[idx]?.Name ?? null;
-}
-
-/** Keyboard: choreo keys (1,2,L) + expression keys (Q..]). Only plain
- * keydowns (no repeats, no IME) while no edit mode owns the keyboard;
- * typing elsewhere is unaffected because the overlay window has no text
- * inputs. */
-window.addEventListener('keydown', (e) => {
-  if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
-  const key = e.key.toLowerCase();
-  const choreoName = CHOREO_KEYS[key];
-  if (choreoName) {
-    state.choreo?.play(choreoName);
-    return;
-  }
-  const exprName = EXPRESSION_KEYS[key];
-  if (exprName) setExpressionByName(exprName);
-});
-
 (async () => {
   try {
-    const { models, model, trackMouse, charOffset, scaleMul } = await window.overlay.getState();
-    state.models = models;
+    const { model, modelUrl, trackMouse, charOffset, scaleMul } = await window.overlay.getState();
     state.trackMouse = trackMouse !== false;
     if (Number.isFinite(scaleMul)) {
       state.scaleMul = Math.min(2.5, Math.max(0.4, scaleMul));
@@ -1002,12 +681,11 @@ window.addEventListener('keydown', (e) => {
     if (charOffset && Number.isFinite(charOffset.x) && Number.isFinite(charOffset.y)) {
       state.charOffset = charOffset;
     }
-    console.log(`[vtuber] models found: ${models.map((m) => m.name).join(' | ') || '(none)'}`);
-    if (model) await switchModel(model);
-    else console.warn('[vtuber] no models found under ../character_models');
-    // Warm the rest of the cache in the background — later switches attach
-    // instantly instead of parsing mid-interaction.
-    preloadAllModels();
+    if (modelUrl) {
+      await loadModel(modelUrl, model);
+    } else {
+      console.warn('[vtuber] no model found under character_models (expected Hiyori/)');
+    }
   } catch (err) {
     console.error('[vtuber] boot failed:', err);
   }

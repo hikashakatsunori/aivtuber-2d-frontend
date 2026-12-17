@@ -26,12 +26,22 @@ const {
   Tray,
   Menu,
   nativeImage,
+  safeStorage,
 } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
+const db = require('./db');
+const {
+  normalizeWidgetUrl,
+  extractBid,
+  widgetOrigin,
+  parseLegacyEnvWidgetUrl,
+} = require('./widget-url');
 
-const MODELS_DIR = path.resolve(__dirname, '..', '..', 'character_models');
+// Models live inside the project root (character_models/Hiyori/...), not in
+// a sibling folder.
+const MODELS_DIR = path.resolve(__dirname, '..', 'character_models');
 const MODEL_SCHEME = 'vtuber-model';
 const WINDOW_W = 630;
 const WINDOW_H = 840;
@@ -74,6 +84,7 @@ let win = null;
 let chatWin = null;
 let tray = null;
 let dragOffset = null;
+let isQuitting = false;
 
 const state = {
   x: null,
@@ -94,9 +105,10 @@ const state = {
 };
 
 // Chat panel window state (persisted separately from the character overlay,
-// same save-file). The panel embeds the official BotRix multistream widget
-// (the exact page an OBS browser source loads) when a widget URL is
-// configured. Panel default: hidden until the user enables it.
+// same SQLite state row). The panel embeds the official BotRix multistream
+// widget (the exact page an OBS browser source loads) when a widget URL is
+// configured (stored encrypted in SQLite). Panel default: hidden until the
+// user enables it.
 const chatState = {
   x: null,
   y: null,
@@ -116,55 +128,156 @@ let editMode = 'off'; // 'off' | 'container' | 'character'
 
 /* ------------------------------------------------------------------ state */
 
-function stateFile() {
-  return path.join(app.getPath('userData'), 'overlay-state.json');
+// OS-keystore encryption adapter for electron/db.js. On Windows this is
+// DPAPI, on macOS the Keychain, on Linux libsecret/kwallet. The Linux
+// `basic_text` backend is a hardcoded password and is treated as unavailable
+// so secrets are never stored with effectively no encryption.
+const secretStorage = {
+  isAvailable() {
+    try {
+      if (!safeStorage.isEncryptionAvailable()) return false;
+      if (
+        process.platform === 'linux' &&
+        typeof safeStorage.getSelectedStorageBackend === 'function'
+      ) {
+        const backend = safeStorage.getSelectedStorageBackend();
+        if (backend === 'basic_text' || backend === 'unknown') return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  encrypt(text) {
+    return safeStorage.encryptString(text).toString('base64');
+  },
+  decrypt(data) {
+    return safeStorage.decryptString(Buffer.from(data, 'base64'));
+  },
+};
+
+const numOrNull = (v) => {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
+const clampNum = (v, lo, hi, fallback) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
+};
+
+/** Apply a persisted state object with defensive sanitization. Any
+ * hand-edited/corrupt value falls back to the boot constant instead of
+ * wedging the windows, the fit math, or the IPC handlers with NaN/null. */
+function applySavedState(saved) {
+  if (!saved || typeof saved !== 'object') return;
+  state.x = numOrNull(saved.x);
+  state.y = numOrNull(saved.y);
+  const w = numOrNull(saved.w);
+  const h = numOrNull(saved.h);
+  state.w = w !== null ? Math.max(MIN_WIN_W, Math.round(w)) : WINDOW_W;
+  state.h = h !== null ? Math.max(MIN_WIN_H, Math.round(h)) : WINDOW_H;
+  state.pinned = saved.pinned !== false;
+  state.trackMouse = saved.trackMouse !== false;
+  // A model saved by an older version pointed at a .vrm — drop it so the
+  // scan picks a fresh default.
+  state.model =
+    typeof saved.model === 'string' && saved.model.endsWith('.model3.json')
+      ? saved.model
+      : null;
+  const mul = Number(saved.scaleMul);
+  state.scaleMul = Number.isFinite(mul) && mul >= 0.4 && mul <= 2.5 ? mul : 1;
+  const off = saved.charOffset && typeof saved.charOffset === 'object' ? saved.charOffset : {};
+  state.charOffset = {
+    x: clampNum(off.x, -4, 4, 0),
+    y: clampNum(off.y, -4, 4, 0),
+  };
+  if (saved.chat && typeof saved.chat === 'object') {
+    const chat = saved.chat;
+    chatState.x = numOrNull(chat.x);
+    chatState.y = numOrNull(chat.y);
+    const cw = numOrNull(chat.w);
+    const ch = numOrNull(chat.h);
+    chatState.w = cw !== null ? Math.max(240, Math.round(cw)) : 340;
+    chatState.h = ch !== null ? Math.max(320, Math.round(ch)) : 480;
+    chatState.pinned = chat.pinned !== false;
+    chatState.transparent = chat.transparent !== false;
+    chatState.open = Boolean(chat.open);
+  }
+}
+
+/** One-time import of the legacy `.env` widget URL into the encrypted DB.
+ * The plaintext file is removed only after the encrypted write succeeds. */
+function migrateLegacyEnvWidgetUrl() {
+  try {
+    if (db.hasSecret('botrix_widget_url')) return;
+    const envPath = path.join(__dirname, '..', '.env');
+    if (!fs.existsSync(envPath)) return;
+    const raw = parseLegacyEnvWidgetUrl(fs.readFileSync(envPath, 'utf8'));
+    if (!raw) return;
+    const { url, error } = normalizeWidgetUrl(raw);
+    if (error || !url) {
+      console.warn('[db] legacy .env BOTRIX_WIDGET_URL is invalid — not migrated');
+      return;
+    }
+    db.setBotrixWidgetUrl(url);
+    console.log('[db] migrated legacy .env widget URL into encrypted storage');
+    try {
+      fs.unlinkSync(envPath);
+    } catch (err) {
+      console.warn('[db] could not remove legacy .env after migration:', err.message);
+    }
+  } catch (err) {
+    console.error('[db] legacy .env migration failed:', err.message);
+  }
 }
 
 function loadState() {
+  let saved = null;
   try {
-    const saved = JSON.parse(fs.readFileSync(stateFile(), 'utf8'));
-    Object.assign(state, saved);
-    // Sanitize the loaded scale multiplier: hand-edited/corrupt state must
-    // not wedge the renderer with NaN (the fit multiplies by it).
-    if (!Number.isFinite(state.scaleMul) || state.scaleMul < 0.4 || state.scaleMul > 2.5) {
-      state.scaleMul = 1;
-    }
-    // Window geometry: `typeof NaN === 'number'` passes a plain typeof
-    // check, and a BrowserWindow built with NaN bounds ends up at an
-    // arbitrary/clamped position or fails to size — coerce anything
-    // non-finite back to the boot constants.
-    for (const key of ['x', 'y', 'w', 'h']) {
-      if (!Number.isFinite(Number(state[key]))) state[key] = null;
-    }
-    if (state.w !== null) state.w = Math.max(MIN_WIN_W, Math.round(state.w));
-    if (state.h !== null) state.h = Math.max(MIN_WIN_H, Math.round(state.h));
-    // A model saved by an older version pointed at a .vrm — drop it so the
-    // scan picks a fresh default.
-    if (typeof state.model === 'string' && !state.model.endsWith('.model3.json')) {
-      state.model = null;
-    }
-    // Chat panel state rides in the same file under its own key.
-    if (saved.chat && typeof saved.chat === 'object') {
-      Object.assign(chatState, saved.chat);
-      // Same NaN guard for the chat panel's geometry (its window has its
-      // own minimums; non-finite values fall back to the defaults).
-      for (const key of ['x', 'y', 'w', 'h']) {
-        if (!Number.isFinite(Number(chatState[key]))) chatState[key] = null;
-      }
-      chatState.pinned = Boolean(chatState.pinned);
-      chatState.transparent = chatState.transparent !== false;
-      chatState.open = Boolean(chatState.open);
-    }
-  } catch {
-    /* first run */
+    saved = db.loadState();
+  } catch (err) {
+    logUnexpected('state-load', err);
   }
+  if (saved) {
+    applySavedState(saved);
+  } else {
+    // First run on the DB schema: import the legacy JSON state file once.
+    try {
+      const legacyFile = path.join(app.getPath('userData'), 'overlay-state.json');
+      if (fs.existsSync(legacyFile)) {
+        const legacy = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
+        applySavedState(legacy);
+        writeState();
+        try {
+          fs.renameSync(legacyFile, legacyFile + '.migrated');
+        } catch {
+          /* keep the old file if it cannot be renamed */
+        }
+        console.log('[db] migrated legacy overlay-state.json into SQLite');
+      }
+    } catch (err) {
+      console.error('[db] legacy state migration failed:', err.message);
+    }
+  }
+  migrateLegacyEnvWidgetUrl();
 }
 
 let saveTimer = null;
 function writeState() {
   try {
-    fs.mkdirSync(path.dirname(stateFile()), { recursive: true });
-    fs.writeFileSync(stateFile(), JSON.stringify({ ...state, chat: chatState }, null, 2));
+    db.saveState({
+      x: state.x,
+      y: state.y,
+      w: state.w,
+      h: state.h,
+      pinned: state.pinned,
+      trackMouse: state.trackMouse,
+      model: state.model,
+      scaleMul: state.scaleMul,
+      charOffset: state.charOffset,
+      chat: chatState,
+    });
   } catch (err) {
     console.error('[state] failed to save:', err.message);
   }
@@ -175,6 +288,13 @@ function saveState() {
     saveTimer = null;
     writeState();
   }, 250);
+}
+function flushState() {
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    writeState();
+  }
 }
 
 /* ----------------------------------------------------------------- models */
@@ -207,6 +327,37 @@ function scanModels() {
 
 function modelUrl(rel) {
   return `${MODEL_SCHEME}://local/${rel.split('/').map(encodeURIComponent).join('/')}`;
+}
+
+// The companion targets Hiyori; if its model is absent, fall back to the
+// first Cubism 4 model discovered under character_models.
+const PREFERRED_MODEL = 'Hiyori/Hiyori.model3.json';
+function resolveModelRel() {
+  const models = scanModels();
+  if (models.some((m) => m.rel === PREFERRED_MODEL)) return PREFERRED_MODEL;
+  return models.length ? models[0].rel : null;
+}
+
+/** Resolve the directory holding the model referenced by `rel` (a rel path
+ * produced by scanModels, e.g. "Hiyori/Hiyori.model3.json"), refusing any
+ * traversal outside MODELS_DIR. Returns null when the folder is invalid. */
+function resolveModelSubdir(rel) {
+  if (typeof rel !== 'string' || !rel) return null;
+  const parts = rel.split('/');
+  if (
+    !parts.length ||
+    parts.some((s) => !s || s === '.' || s === '..' || s.includes('\\') || s.includes('\0'))
+  ) {
+    return null;
+  }
+  const folder = path.resolve(MODELS_DIR, ...parts.slice(0, -1));
+  if (folder !== MODELS_DIR && !folder.startsWith(MODELS_DIR + path.sep)) return null;
+  try {
+    if (!fs.statSync(folder).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  return folder;
 }
 
 /* --------------------------------------------- fuzzy path resolution ---
@@ -348,7 +499,6 @@ function createTrayIcon() {
 }
 
 function buildTrayMenu() {
-  const models = scanModels();
   return Menu.buildFromTemplate([
     {
       label: 'Pinned on top',
@@ -375,12 +525,7 @@ function buildTrayMenu() {
       click: (item) => setEditMode(item.checked ? 'character' : 'off'),
     },
     { type: 'separator' },
-    ...models.map((m) => ({
-      label: m.name,
-      type: 'radio',
-      checked: state.model === m.rel,
-      click: () => setModel(m.rel),
-    })),
+    { label: 'Chat widget settings…', click: () => openChatSettings() },
     { type: 'separator' },
     { label: 'Quit', click: () => app.quit() },
   ]);
@@ -421,7 +566,7 @@ function clampToDisplay(x, y, w = WINDOW_W, h = WINDOW_H) {
 
 function setPinned(pinned) {
   state.pinned = pinned;
-  if (win) {
+  if (win && !win.isDestroyed()) {
     win.setAlwaysOnTop(pinned, pinned ? 'screen-saver' : 'normal');
   }
   refreshTray();
@@ -442,15 +587,6 @@ function setEditMode(mode) {
   broadcastState();
 }
 
-function setModel(rel) {
-  state.model = rel;
-  refreshTray();
-  saveState();
-  if (win) {
-    win.webContents.send('overlay:model-changed', { rel, url: modelUrl(rel) });
-  }
-}
-
 /** Persist the character size multiplier (bigger/smaller buttons). The
  * renderer owns the live fit; the main process owns persistence. The
  * value is clamped to the same 0.4-2.5 range the renderer applies, so a
@@ -463,13 +599,37 @@ function setScaleMul(mul) {
 }
 
 function broadcastState() {
-  if (win) {
+  if (win && !win.isDestroyed()) {
     win.webContents.send('overlay:state-changed', {
       pinned: state.pinned,
       trackMouse: state.trackMouse,
       editMode,
-      chatOpen: Boolean(chatWin), // sync the chat button's active state
+      chatOpen: Boolean(chatWin && !chatWin.isDestroyed()), // sync the chat button's active state
     });
+  }
+}
+
+/** Harden a renderer's webContents: deny popups/new windows and block
+ * top-level navigation away from the app's own origin. (Iframe navigations
+ * inside the chat panel are subframe navigations and are unaffected.) */
+function lockDownWebContents(wc, allowedPrefixes) {
+  wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+  wc.on('will-navigate', (event, url) => {
+    if (allowedPrefixes.some((prefix) => url.startsWith(prefix))) return;
+    event.preventDefault();
+  });
+}
+
+function rendererDirUrlPrefix() {
+  return pathToFileURL(path.join(__dirname, '..', 'dist', 'renderer')).toString() + '/';
+}
+
+function allowedAppPrefixes(devUrl) {
+  if (!devUrl) return [rendererDirUrlPrefix()];
+  try {
+    return [new URL(devUrl).origin];
+  } catch {
+    return [devUrl];
   }
 }
 
@@ -518,6 +678,7 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
       backgroundThrottling: false,
     },
   });
@@ -528,46 +689,58 @@ function createWindow() {
   // over the character or the controls.
   win.setIgnoreMouseEvents(true, { forward: true });
 
-  win.once('ready-to-show', () => win.show());
+  const mainWindow = win;
+  mainWindow.once('ready-to-show', () => {
+    if (!mainWindow.isDestroyed()) mainWindow.show();
+  });
 
-  win.on('moved', () => {
-    const [wx, wy] = win.getPosition();
+  mainWindow.on('moved', () => {
+    if (mainWindow.isDestroyed()) return;
+    const [wx, wy] = mainWindow.getPosition();
     state.x = wx;
     state.y = wy;
     saveState();
   });
 
-  win.on('resized', () => {
+  mainWindow.on('resized', () => {
+    if (mainWindow.isDestroyed()) return;
     // A maximize fires this too — persist the user's real size, which the
     // un-maximize resize delivers, not the maximized one.
-    if (win.isMaximized()) return;
-    const [ww, wh] = win.getSize();
+    if (mainWindow.isMaximized()) return;
+    const [ww, wh] = mainWindow.getSize();
     state.w = ww;
     state.h = wh;
     saveState();
   });
 
-  win.on('closed', () => {
+  mainWindow.on('closed', () => {
     win = null;
   });
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
+  lockDownWebContents(mainWindow.webContents, allowedAppPrefixes(devUrl));
   if (devUrl) {
-    win.loadURL(devUrl);
+    mainWindow.loadURL(devUrl).catch((err) => {
+      console.error('[did-fail-load]', err && err.message ? err.message : err);
+    });
   } else {
-    win.loadFile(path.join(__dirname, '..', 'dist', 'renderer', 'index.html'));
+    mainWindow
+      .loadFile(path.join(__dirname, '..', 'dist', 'renderer', 'index.html'))
+      .catch((err) => {
+        console.error('[did-fail-load]', err && err.message ? err.message : err);
+      });
   }
 
   // Forward renderer console output here so `npm run dev` shows everything.
   // Single-argument form: Electron picks the legacy (level, message, ...)
   // signature when the listener declares extra parameters, which is deprecated.
-  win.webContents.on('console-message', (event) => {
+  mainWindow.webContents.on('console-message', (event) => {
     console.log(`[renderer:${event.level}] ${event.message}`);
   });
-  win.webContents.on('preload-error', (_e, preloadPath, error) => {
+  mainWindow.webContents.on('preload-error', (_e, preloadPath, error) => {
     console.error('[preload-error]', preloadPath, error);
   });
-  win.webContents.on('did-fail-load', (_e, code, desc) => {
+  mainWindow.webContents.on('did-fail-load', (_e, code, desc) => {
     console.error('[did-fail-load]', code, desc);
   });
   // Self-healing overlay: if the renderer process crashes (or OOMs), reload
@@ -575,7 +748,7 @@ function createWindow() {
   // transparent blank over the desktop. Guarded against a tight crash loop
   // by only reloading if the last crash was more than a few seconds ago.
   let lastRendererCrashAt = 0;
-  win.webContents.on('render-process-gone', (_e, details) => {
+  mainWindow.webContents.on('render-process-gone', (_e, details) => {
     logUnexpected('render-process-gone', `${details?.reason} (exitCode ${details?.exitCode})`);
     if (!win || win.isDestroyed() || win.isBeingDestroyed()) return;
     const now = Date.now();
@@ -602,7 +775,8 @@ function createWindow() {
  *   - pin button: always-on-top overlay mode, like the character window
  *   - transparency button: translucent glass vs solid background
  *   - the BotRix multistream widget iframe renders live messages itself
- * Bounds persist in the shared state file (chatState) across restarts.
+ *   - settings sheet: paste/save the widget URL (encrypted in SQLite)
+ * Bounds persist in the shared SQLite state row across restarts.
  */
 function createChatWindow() {
   const display = screen.getPrimaryDisplay();
@@ -630,7 +804,7 @@ function createChatWindow() {
     y = Math.round(display.workArea.y + 24);
   }
 
-  chatWin = new BrowserWindow({
+  const panelWin = new BrowserWindow({
     width: w,
     height: h,
     minWidth: 240,
@@ -653,73 +827,67 @@ function createChatWindow() {
       preload: path.join(__dirname, 'chat-preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      // The panel embeds the BotRix widget iframe — webview/iframe needs
-      // this ON for the remote page to run its scripts inside Electron.
+      sandbox: true,
+      // The panel embeds the BotRix widget iframe — keep timers smooth while
+      // the panel is visible.
       backgroundThrottling: false,
     },
   });
+  chatWin = panelWin;
 
-  if (chatState.pinned) chatWin.setAlwaysOnTop(true, 'screen-saver');
+  if (chatState.pinned) panelWin.setAlwaysOnTop(true, 'screen-saver');
 
-  chatWin.once('ready-to-show', () => chatWin.show());
+  panelWin.once('ready-to-show', () => {
+    if (!panelWin.isDestroyed()) panelWin.show();
+  });
 
-  chatWin.on('moved', () => {
-    if (!chatWin) return;
-    const [wx, wy] = chatWin.getPosition();
+  panelWin.on('moved', () => {
+    if (panelWin.isDestroyed()) return;
+    const [wx, wy] = panelWin.getPosition();
     chatState.x = wx;
     chatState.y = wy;
     saveState();
   });
-  chatWin.on('resized', () => {
-    if (!chatWin) return;
-    const [ww, wh] = chatWin.getSize();
+  panelWin.on('resized', () => {
+    if (panelWin.isDestroyed()) return;
+    const [ww, wh] = panelWin.getSize();
     chatState.w = ww;
     chatState.h = wh;
     saveState();
   });
-  chatWin.on('closed', () => {
-    chatWin = null;
-    chatState.open = false;
-    saveState();
-    broadcastState(); // let the character window's chat button go inactive
+  panelWin.on('closed', () => {
+    stopViewerPolling();
+    stopWidgetThemePolling();
+    if (chatWin === panelWin) chatWin = null;
+    // Only a user-initiated close clears the persisted "open" flag; during
+    // app quit the panel should reopen next session as it was left.
+    if (!isQuitting) {
+      chatState.open = false;
+      saveState();
+      broadcastState(); // let the character window's chat button go inactive
+    }
   });
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
+  lockDownWebContents(panelWin.webContents, allowedAppPrefixes(devUrl));
   if (devUrl) {
-    chatWin.loadURL(new URL('chat.html', devUrl).toString());
+    panelWin.loadURL(new URL('chat.html', devUrl).toString()).catch((err) => {
+      console.error('[chat] failed to load:', err && err.message ? err.message : err);
+    });
   } else {
-    chatWin.loadFile(path.join(__dirname, '..', 'dist', 'renderer', 'chat.html'));
+    panelWin
+      .loadFile(path.join(__dirname, '..', 'dist', 'renderer', 'chat.html'))
+      .catch((err) => {
+        console.error('[chat] failed to load:', err && err.message ? err.message : err);
+      });
   }
 
   // viewer counts: poll while the panel is open, stop when it closes
   startViewerPolling();
-  chatWin.once('closed', () => stopViewerPolling());
 
-  chatWin.webContents.once('did-finish-load', () => {
-    // Theme the embedded BotRix widget (panel-matched look) once its frame
-    // appears — the iframe loads after the panel page, so poll briefly.
-    // Keep injecting until the widget frame is up AND has rendered real
-    // chat rows (the styling — and the one-shot structure diagnostic —
-    // must land on actual messages), then stop: the injected
-    // MutationObserver keeps normalizing rows that arrive later, and
-    // re-theming is redone on demand by the transparency toggle. The 30 s
-    // cap ends the poll for widgets that never load at all.
-    const frameTimer = setInterval(() => {
-      if (!chatWin || chatWin.isDestroyed()) {
-        clearInterval(frameTimer);
-        return;
-      }
-      if (!injectChatWidgetStyle()) return; // widget frame not up yet
-      widgetHasChatRows()
-        .then((hasRows) => {
-          if (!hasRows) return; // keep polling until real messages exist
-          clearInterval(frameTimer);
-          injectChatWidgetStyle(); // one final injection, then stop
-        })
-        .catch(() => {});
-    }, 1500);
-    setTimeout(() => clearInterval(frameTimer), 30000);
-    chatWin.once('closed', () => clearInterval(frameTimer));
+  panelWin.webContents.once('did-finish-load', () => {
+    // Theme the embedded widget (panel-matched look) once its frame appears.
+    startWidgetThemePolling();
   });
 
   chatState.open = true;
@@ -727,30 +895,61 @@ function createChatWindow() {
 }
 
 function setChatOpen(open) {
-  if (open && !chatWin) {
-    createChatWindow();
-  } else if (!open && chatWin) {
+  if (open) {
+    if (!chatWin || chatWin.isDestroyed()) createChatWindow();
+  } else if (chatWin && !chatWin.isDestroyed()) {
     chatWin.close(); // 'closed' handler clears state + broadcastState
     return;
   }
   broadcastState();
 }
 
-/** The BotRix multistream widget URL for the chat panel's iframe — the
- * exact page an OBS browser source loads. Optional: put
- * BOTRIX_WIDGET_URL=https://... in frontend/.env */
+/** Open the chat panel and focus its widget-settings sheet (tray menu). */
+function openChatSettings() {
+  if (!chatWin || chatWin.isDestroyed()) setChatOpen(true);
+  if (!chatWin || chatWin.isDestroyed()) return;
+  const wc = chatWin.webContents;
+  const send = () => {
+    if (chatWin && !chatWin.isDestroyed()) chatWin.webContents.send('chat:open-settings');
+  };
+  if (wc.isLoading()) wc.once('did-finish-load', send);
+  else send();
+  if (!chatWin.isDestroyed()) {
+    chatWin.show();
+    chatWin.focus();
+  }
+}
+
+/** Decrypted BotRix multistream widget URL from the SQLite secrets store.
+ * Returns null when not configured or when decryption fails. */
 function getBotrixWidgetUrl() {
   try {
-    const envPath = path.join(__dirname, '..', '.env');
-    const envText = fs.readFileSync(envPath, 'utf8');
-    const m = envText.match(/^\s*BOTRIX_WIDGET_URL\s*=\s*(.+)$/m);
-    let url = m ? m[1].trim() : '';
-    if (url.startsWith('"') && url.endsWith('"')) url = url.slice(1, -1);
-    if (url.startsWith("'") && url.endsWith("'")) url = url.slice(1, -1);
-    return url || null;
+    return db.getBotrixWidgetUrl();
   } catch {
     return null;
   }
+}
+
+/** Validate + persist a widget URL change (encrypted in SQLite) and restart
+ * viewer polling for the new session id. Empty input clears the stored URL. */
+function updateWidgetUrl(raw) {
+  const { url, error } = normalizeWidgetUrl(raw);
+  if (error) return { ok: false, error };
+  try {
+    if (url) db.setBotrixWidgetUrl(url);
+    else db.clearBotrixWidgetUrl();
+  } catch (err) {
+    console.error('[chat] failed to save widget URL:', err && err.message ? err.message : err);
+    return { ok: false, error: err && err.message ? err.message : 'Failed to save widget URL.' };
+  }
+  stopViewerPolling();
+  if (chatWin && !chatWin.isDestroyed()) {
+    startViewerPolling();
+    // The chat renderer swaps the iframe after this IPC returns; re-poll so
+    // the new widget frame gets the panel theme injected too.
+    startWidgetThemePolling();
+  }
+  return { ok: true, url };
 }
 
 /* -------------------------------------------------- viewer counts --- */
@@ -761,18 +960,25 @@ function getBotrixWidgetUrl() {
 // the counts to the chat panel's header — same bid, same session.
 const VIEWER_POLL_S = 30; // the widget's own cadence
 let viewerTimer = null;
+let viewerPollGen = 0;
+let viewerPollInFlight = false;
 
 async function fetchPlatformViewers(bid, platform) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
   try {
-    const url = `https://botrix.live/api/widgets/viewers?platform=${platform}&bid=${bid}`;
     // NOTE: no Referer header. A custom Referer is a fetch-spec forbidden
     // header that Electron's network service rejects outright in some
     // contexts (ERR_BLOCKED_BY_CLIENT — the whole poll fails with it), and
     // the live endpoint returns the identical body without it (verified:
     // {"viewerCount":N,"ok":...} both ways), so it was never needed. The
     // browser UA stays — plain net.fetch sends the Electron UA otherwise.
-    const res = await net.fetch(url, {
+    const url = new URL('https://botrix.live/api/widgets/viewers');
+    url.searchParams.set('platform', platform);
+    url.searchParams.set('bid', bid);
+    const res = await net.fetch(url.toString(), {
       headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: controller.signal,
     });
     if (!res.ok) return 0;
     const data = await res.json();
@@ -780,56 +986,116 @@ async function fetchPlatformViewers(bid, platform) {
     return Number.isFinite(n) && n > 0 ? n : 0; // -1 (offline) and 0 read as 0
   } catch {
     return 0;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
 /** Poll all platforms' viewer counts and push them to the chat panel.
  * Failure of any platform just reads as 0 — the poller never crashes.
- * When no widget URL is configured there is no bid to poll with, so the
- * poll disarms itself instead of waking every 30 s forever to do
- * nothing (startViewerPolling will re-arm it if the panel is reopened
- * after a URL has been added). */
+ * When no widget URL/bid is configured the poll never arms itself, so it
+ * does not wake every 30 s to do nothing. */
 async function pollViewerCounts() {
   const bid = getBotrixBid();
   if (!bid) {
     stopViewerPolling();
     return;
   }
-  const [twitch, youtube, kick] = await Promise.all([
-    fetchPlatformViewers(bid, 'twitch'),
-    fetchPlatformViewers(bid, 'youtube'),
-    fetchPlatformViewers(bid, 'kick'),
-  ]);
-  const total = twitch + youtube + kick;
-  const payload = { total, twitch, youtube, kick };
-  if (chatWin && !chatWin.isDestroyed()) {
-    chatWin.webContents.send('chat:viewers', payload);
+  if (viewerPollInFlight) return;
+  viewerPollInFlight = true;
+  const gen = viewerPollGen;
+  try {
+    const [twitch, youtube, kick] = await Promise.all([
+      fetchPlatformViewers(bid, 'twitch'),
+      fetchPlatformViewers(bid, 'youtube'),
+      fetchPlatformViewers(bid, 'kick'),
+    ]);
+    if (gen !== viewerPollGen) return; // poll stopped/restarted while pending
+    const total = twitch + youtube + kick;
+    const payload = { total, twitch, youtube, kick };
+    if (chatWin && !chatWin.isDestroyed()) {
+      chatWin.webContents.send('chat:viewers', payload);
+    }
+  } finally {
+    viewerPollInFlight = false;
   }
 }
 
 /** Extract the bid from the configured widget URL (single source of truth:
- * BOTRIX_WIDGET_URL carries the session id). */
+ * the encrypted widget URL carries the session id). */
 function getBotrixBid() {
-  const url = getBotrixWidgetUrl();
-  if (!url) return null;
-  const m = url.match(/[?&]bid=([^&]+)/);
-  return m ? m[1] : null;
+  return extractBid(getBotrixWidgetUrl());
 }
 
 function startViewerPolling() {
   if (viewerTimer) return;
+  // Arm the timer only when there is a bid to poll; checking inside the async
+  // poll would run after the interval below had already been created.
+  if (!getBotrixBid()) return;
+  viewerPollGen++;
   pollViewerCounts(); // immediate first count
   viewerTimer = setInterval(pollViewerCounts, VIEWER_POLL_S * 1000);
 }
 
 function stopViewerPolling() {
+  viewerPollGen++;
+  viewerPollInFlight = false;
   if (viewerTimer) {
     clearInterval(viewerTimer);
     viewerTimer = null;
   }
 }
 
+/** True when a frame URL belongs to the currently configured widget origin. */
+function isWidgetFrameUrl(frameUrl) {
+  const want = widgetOrigin(getBotrixWidgetUrl());
+  if (!want || !frameUrl) return false;
+  try {
+    return new URL(frameUrl).origin === want;
+  } catch {
+    return false;
+  }
+}
+
 /* ------------------------------------------- chat widget panel-theme --- */
+
+// Widget-frame theme injection poll: the widget iframe loads asynchronously
+// after the panel page (and is replaced when the configured URL changes), so
+// poll until the frame is up and has rendered real chat rows, then stop. The
+// 30 s cap ends the poll for widgets that never load at all.
+let themePollTimer = null;
+let themePollCap = null;
+
+function stopWidgetThemePolling() {
+  if (themePollTimer) {
+    clearInterval(themePollTimer);
+    themePollTimer = null;
+  }
+  if (themePollCap) {
+    clearTimeout(themePollCap);
+    themePollCap = null;
+  }
+}
+
+function startWidgetThemePolling() {
+  stopWidgetThemePolling();
+  const tick = () => {
+    if (!chatWin || chatWin.isDestroyed()) {
+      stopWidgetThemePolling();
+      return;
+    }
+    if (!injectChatWidgetStyle()) return; // widget frame not up yet
+    widgetHasChatRows()
+      .then((hasRows) => {
+        if (!hasRows) return; // keep polling until real messages exist
+        stopWidgetThemePolling();
+        injectChatWidgetStyle(); // one final injection, then stop
+      })
+      .catch(() => {});
+  };
+  themePollTimer = setInterval(tick, 1500);
+  themePollCap = setTimeout(stopWidgetThemePolling, 30000);
+}
 
 // Platform icon paths (24x24 library shapes, same as the old panel used).
 const CHAT_ICON_PATHS = {
@@ -1042,7 +1308,7 @@ function injectChatWidgetStyle() {
   }
   let injected = false;
   for (const frame of frames) {
-    if (frame && frame.url && frame.url.includes('botrix.live')) {
+    if (frame && isWidgetFrameUrl(frame.url)) {
       injected = true;
       Promise.resolve(frame.executeJavaScript(code, false)).catch(() => {});
     }
@@ -1063,7 +1329,7 @@ async function widgetHasChatRows() {
     return false;
   }
   for (const frame of frames) {
-    if (frame && frame.url && frame.url.includes('botrix.live')) {
+    if (frame && isWidgetFrameUrl(frame.url)) {
       try {
         const rows = await frame.executeJavaScript(
           'document.querySelectorAll(".chatMsg").length',
@@ -1114,10 +1380,14 @@ function startCursorTracking() {
     }
     if (last && point.x === last.x && point.y === last.y) return;
     last = point;
-    win.webContents.send('overlay:cursor', {
-      x: point.x - bounds.x,
-      y: point.y - bounds.y,
-    });
+    try {
+      win.webContents.send('overlay:cursor', {
+        x: point.x - bounds.x,
+        y: point.y - bounds.y,
+      });
+    } catch {
+      /* webContents navigated/reloaded mid-send — skip this tick */
+    }
   };
   const timer = setInterval(tick, POLL_MS);
   if (typeof timer.unref === 'function') timer.unref();
@@ -1127,7 +1397,7 @@ function startCursorTracking() {
 
 function registerIpc() {
   ipcMain.on('overlay:set-ignore', (_e, ignore) => {
-    if (win) win.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
+    if (win && !win.isDestroyed()) win.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
   });
 
   ipcMain.on('overlay:drag-start', (_e, grabX, grabY) => {
@@ -1135,7 +1405,7 @@ function registerIpc() {
   });
 
   ipcMain.on('overlay:drag-move', (_e, screenX, screenY) => {
-    if (!win || !dragOffset) return;
+    if (!win || win.isDestroyed() || !dragOffset) return;
     // Clamped with the same limits as boot (and the window's LIVE size), so
     // the window can never be dragged into a spot where it (and the
     // character) vanishes off-screen.
@@ -1151,7 +1421,7 @@ function registerIpc() {
 
   ipcMain.on('overlay:drag-end', () => {
     dragOffset = null;
-    if (win) {
+    if (win && !win.isDestroyed()) {
       const [wx, wy] = win.getPosition();
       state.x = wx;
       state.y = wy;
@@ -1175,19 +1445,22 @@ function registerIpc() {
   // Returns the TRUE open state — if window creation fails, the renderer
   // must see false so the button doesn't stay lit on a dead toggle.
   ipcMain.handle('overlay:toggle-chat', () => {
-    const wanted = !chatWin;
+    const wanted = !(chatWin && !chatWin.isDestroyed());
     try {
       setChatOpen(wanted);
     } catch (err) {
       console.error('[chat] toggle failed:', err.message);
       return false;
     }
-    return Boolean(chatWin);
+    if (!wanted) return false;
+    return Boolean(chatWin && !chatWin.isDestroyed());
   });
 
   ipcMain.handle('chat:toggle-pin', () => {
     chatState.pinned = !chatState.pinned;
-    if (chatWin) chatWin.setAlwaysOnTop(chatState.pinned, 'screen-saver');
+    if (chatWin && !chatWin.isDestroyed()) {
+      chatWin.setAlwaysOnTop(chatState.pinned, 'screen-saver');
+    }
     saveState();
     return chatState.pinned;
   });
@@ -1206,8 +1479,17 @@ function registerIpc() {
     transparent: chatState.transparent,
   }));
 
-  // The BotRix widget URL for the panel's iframe (from BOTRIX_WIDGET_URL).
+  // The BotRix widget URL for the panel's iframe (decrypted from SQLite).
   ipcMain.handle('chat:get-widget-url', () => getBotrixWidgetUrl());
+
+  // Validate + save (or clear) the widget URL, encrypted at rest in SQLite.
+  // Only the chat panel renderer may write it.
+  ipcMain.handle('chat:set-widget-url', (e, raw) => {
+    if (!chatWin || chatWin.isDestroyed() || e.sender !== chatWin.webContents) {
+      return { ok: false, error: 'Widget settings can only be changed from the chat panel.' };
+    }
+    return updateWidgetUrl(raw);
+  });
 
   // Panel close button — same path as toggling off from the character menu.
   ipcMain.on('chat:close', () => {
@@ -1215,12 +1497,9 @@ function registerIpc() {
   });
 
   ipcMain.handle('overlay:get-state', () => {
-    const models = scanModels();
-    // The saved model may no longer exist (e.g. models were replaced) — fall
-    // back to the first available one instead of loading nothing.
-    if (!models.some((m) => m.rel === state.model)) {
-      state.model = models.length ? models[0].rel : null;
-      refreshTray();
+    const model = resolveModelRel();
+    if (model !== state.model) {
+      state.model = model;
       saveState();
     }
     return {
@@ -1228,34 +1507,25 @@ function registerIpc() {
       trackMouse: state.trackMouse,
       model: state.model,
       modelUrl: state.model ? modelUrl(state.model) : null,
-      models,
       scaleMul: state.scaleMul,
       charOffset: state.charOffset,
       editMode,
-      chatOpen: Boolean(chatWin),
+      chatOpen: Boolean(chatWin && !chatWin.isDestroyed()),
     };
   });
 
-  ipcMain.handle('overlay:set-model', (_e, rel) => {
-    setModel(rel);
-    return { rel, url: modelUrl(rel) };
-  });
-
   // Fallback physics discovery: list the *.physics3.json files inside a
-  // model's folder (rel path). Used when a model3.json has no
-  // FileReferences.Physics entry — the renderer then tries each discovered
-  // file over the model protocol. Empty on failure.
+  // model's folder, relative to that folder (so the renderer can pass each
+  // name straight to settings.resolveURL). Used when a model3.json has no
+  // FileReferences.Physics entry. Empty on failure.
   ipcMain.handle('overlay:find-physics', (_e, rel) => {
     try {
-      const dir = resolveModelPath(rel.split('/').slice(0, -1).join('/'));
-      const base = dir && dir.startsWith(MODELS_DIR + path.sep) ? dir : MODELS_DIR;
-      const target = path.resolve(base, rel);
-      const folder = path.dirname(target);
-      if (!folder.startsWith(MODELS_DIR + path.sep)) return [];
+      const folder = resolveModelSubdir(rel);
+      if (!folder) return [];
       return fs
         .readdirSync(folder)
         .filter((f) => /\.physics3\.json$/i.test(f))
-        .map((f) => path.posix.join(...path.posix.dirname(rel.split('/').join('/')).split('/'), f));
+        .sort();
     } catch {
       return [];
     }
@@ -1289,6 +1559,14 @@ function registerIpc() {
       h,
     );
     win.setBounds({ x: pos.x, y: pos.y, width: w, height: h });
+    // Persist explicitly: programmatic setBounds does not reliably emit the
+    // 'moved'/'resized' events on every platform, so edit-mode window moves
+    // and resizes would otherwise be lost on restart.
+    state.x = pos.x;
+    state.y = pos.y;
+    state.w = w;
+    state.h = h;
+    saveState();
   });
 
   // The character offset arrives as fractions of the window. The renderer
@@ -1296,10 +1574,6 @@ function registerIpc() {
   // payload corrupting the saved state. It may legitimately exceed ±1: the
   // character is allowed to hang off the window edges (a visible anchor
   // always stays in view).
-  const clampNum = (v, lo, hi, fallback) => {
-    const n = Number(v);
-    return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
-  };
   ipcMain.on('overlay:set-char-offset', (_e, charOffset) => {
     if (!charOffset || typeof charOffset !== 'object') return;
     state.charOffset = {
@@ -1312,7 +1586,6 @@ function registerIpc() {
   });
 
   ipcMain.on('overlay:close', () => {
-    console.log('[quit-debug] overlay:close IPC received — quitting');
     app.quit();
   });
 }
@@ -1347,16 +1620,31 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (win) win.show();
+    if (win && !win.isDestroyed()) win.show();
     // The user re-launched the app — restore the chat panel too if they
     // had it open (or left it open last session and hid it), mirroring
     // the character window's "bring everything back" behavior.
     if (chatState.open) setChatOpen(true);
-    else if (chatWin) chatWin.show();
+    else if (chatWin && !chatWin.isDestroyed()) chatWin.show();
   });
 
   app.whenReady().then(() => {
     app.setAppUserModelId('ai-assistant.companion-overlay');
+
+    // Open the local SQLite store (state + OS-encrypted secrets). If the
+    // on-disk DB is corrupt/unusable, fall back to an in-memory DB so the
+    // overlay still starts while the failure is logged loudly.
+    const dbPath = path.join(app.getPath('userData'), 'aivtuber.db');
+    try {
+      db.initDatabase(dbPath, secretStorage);
+    } catch (err) {
+      logUnexpected('db-open', err);
+      try {
+        db.initDatabase(':memory:', secretStorage);
+      } catch (err2) {
+        logUnexpected('db-memory', err2);
+      }
+    }
 
     protocol.handle(MODEL_SCHEME, async (request) => {
       try {
@@ -1389,27 +1677,31 @@ if (!gotLock) {
     });
 
     loadState();
+    state.model = resolveModelRel();
     registerIpc();
     createWindow();
     createTray();
     startCursorTracking();
     // Restore the chat panel if the user left it open last session.
     if (chatState.open) setChatOpen(true);
+  }).catch((err) => {
+    logUnexpected('whenReady', err);
   });
 
   app.on('window-all-closed', () => {
-    console.log('[quit-debug] window-all-closed — all windows gone');
     app.quit();
   });
 
   // Flush a pending (debounced) state save so the last window position /
   // model choice is not lost when the app quits within the debounce window.
   app.on('before-quit', () => {
-    console.log('[quit-debug] before-quit fired');
-    if (saveTimer !== null) {
-      clearTimeout(saveTimer);
-      saveTimer = null;
-      writeState();
-    }
+    isQuitting = true;
+    flushState();
+  });
+
+  // Close SQLite cleanly after every window has shut down (state flushed in
+  // before-quit above).
+  app.on('will-quit', () => {
+    db.closeDatabase();
   });
 }

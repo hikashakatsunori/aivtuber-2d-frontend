@@ -4,13 +4,13 @@
     <meta charset="UTF-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; frame-src https:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+      content="default-src 'self'; frame-src https: about:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'"
     />
     <!-- frame-src is https: (not a pinned host): the widget origin comes
-      from BOTRIX_WIDGET_URL in the local trusted .env, and a meta CSP
-      cannot be derived at runtime — pinning one vendor's host made any
-      other configured widget a SILENTLY blank iframe. chat.js validates
-      the URL and surfaces an explicit status when it is unusable. -->
+      from the validated widget URL stored encrypted in the local SQLite DB,
+      and a meta CSP cannot be derived at runtime — pinning one vendor's host
+      made any other configured widget a SILENTLY blank iframe. chat.js
+      validates the URL and surfaces an explicit status when it is unusable. -->
     <title>Hikasha Chat</title>
     <style>
       :root {
@@ -127,7 +127,7 @@
       #chat-header {
         display: flex;
         align-items: center;
-        gap: 8px;
+        gap: 6px;
         padding: 10px 12px 8px;
         -webkit-app-region: drag;
         cursor: default;
@@ -261,6 +261,170 @@
         background: transparent;
         display: block;
       }
+
+      /* ------------------------------------------- widget settings sheet --- */
+      /* Shown in place of the iframe while configuring the widget URL, so
+         controls are never overlaid on top of the cross-origin frame. */
+      #settings-panel {
+        display: none;
+        flex: 1;
+        min-height: 0;
+        flex-direction: column;
+        gap: 10px;
+        padding: 4px 12px 12px;
+        overflow-y: auto;
+        -webkit-app-region: no-drag;
+      }
+      body.settings-open #settings-panel {
+        display: flex;
+      }
+      body.settings-open #chat-frame-wrap {
+        display: none;
+      }
+      #settings-panel .sp-title {
+        color: var(--claude-ink);
+        font-size: 13px;
+        font-weight: 700;
+      }
+      #settings-panel .sp-help {
+        color: var(--claude-ink-soft);
+        font-size: 11px;
+        line-height: 1.45;
+        user-select: text;
+      }
+      .sp-input-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      #widget-url-input {
+        flex: 1;
+        min-width: 0;
+        height: 32px;
+        padding: 6px 9px;
+        border: 1px solid var(--claude-border);
+        border-radius: 9px;
+        background: rgba(255, 255, 255, 0.55);
+        color: var(--claude-ink);
+        font-family: inherit;
+        font-size: 12px;
+        outline: none;
+        user-select: text;
+        -webkit-app-region: no-drag;
+      }
+      #widget-url-input::placeholder {
+        color: var(--claude-ink-soft);
+      }
+      #widget-url-input:focus {
+        border-color: var(--claude-accent);
+        box-shadow: 0 0 0 2px rgba(217, 119, 87, 0.2);
+      }
+      .sp-link {
+        flex: none;
+        border: none;
+        background: transparent;
+        color: var(--claude-accent-deep);
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 600;
+        padding: 3px 4px;
+        border-radius: 6px;
+        cursor: pointer;
+      }
+      .sp-link:hover {
+        background: rgba(61, 57, 41, 0.08);
+      }
+      .sp-error {
+        padding: 6px 8px;
+        border-radius: 8px;
+        background: rgba(179, 38, 30, 0.12);
+        color: #a12620;
+        font-size: 11px;
+        line-height: 1.35;
+        user-select: text;
+      }
+      .sp-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-top: auto;
+        padding-top: 4px;
+      }
+      .sp-spacer {
+        flex: 1;
+      }
+      .sp-btn {
+        border: 1px solid transparent;
+        border-radius: 9px;
+        padding: 7px 11px;
+        font-family: inherit;
+        font-size: 11.5px;
+        font-weight: 600;
+        cursor: pointer;
+        transition:
+          background 0.16s ease,
+          transform 0.16s var(--spring),
+          opacity 0.16s ease;
+        -webkit-app-region: no-drag;
+      }
+      .sp-btn:active {
+        transform: scale(0.95);
+      }
+      .sp-btn:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .sp-btn-primary {
+        background: var(--claude-accent);
+        color: #fff7f2;
+      }
+      .sp-btn-primary:hover:not(:disabled) {
+        background: var(--claude-accent-deep);
+      }
+      .sp-btn-ghost {
+        background: rgba(61, 57, 41, 0.06);
+        color: var(--claude-ink);
+      }
+      .sp-btn-ghost:hover:not(:disabled) {
+        background: rgba(61, 57, 41, 0.13);
+      }
+
+      /* Glass (transparent) mode adaptations for the settings sheet. */
+      body:not(.opaque) #settings-panel .sp-title {
+        color: #ffffff;
+        text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
+      }
+      body:not(.opaque) #settings-panel .sp-help {
+        color: rgba(255, 255, 255, 0.85);
+        text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
+      }
+      body:not(.opaque) #widget-url-input {
+        background: rgba(255, 255, 255, 0.14);
+        border-color: rgba(255, 255, 255, 0.3);
+        color: #ffffff;
+      }
+      body:not(.opaque) #widget-url-input::placeholder {
+        color: rgba(255, 255, 255, 0.55);
+      }
+      body:not(.opaque) .sp-link {
+        color: #ffd2c2;
+        text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
+      }
+      body:not(.opaque) .sp-link:hover {
+        background: rgba(255, 255, 255, 0.14);
+      }
+      body:not(.opaque) .sp-error {
+        background: rgba(179, 38, 30, 0.35);
+        color: #ffe1dc;
+        text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
+      }
+      body:not(.opaque) .sp-btn-ghost {
+        background: rgba(255, 255, 255, 0.12);
+        color: #ffffff;
+      }
+      body:not(.opaque) .sp-btn-ghost:hover:not(:disabled) {
+        background: rgba(255, 255, 255, 0.22);
+      }
     </style>
   </head>
   <body class="resizable">
@@ -289,6 +453,25 @@
           >
         </span>
         <span id="chat-status"><span class="dot"></span>connecting...</span>
+        <button
+          class="hbtn"
+          id="btn-settings"
+          title="Chat widget settings"
+          aria-label="Chat widget settings"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path
+              d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
+            />
+            <circle cx="12" cy="12" r="3" />
+          </svg>
+        </button>
         <button
           class="hbtn"
           id="btn-transparent"
@@ -337,8 +520,41 @@
           </svg>
         </button>
       </div>
+      <div id="settings-panel" role="dialog" aria-label="Chat widget settings" aria-hidden="true">
+        <div class="sp-title">Chat widget</div>
+        <p class="sp-help">
+          Paste your BotRix widget URL (BotRix dashboard &rarr; Widgets &rarr; Copy widget URL). It is
+          validated and stored encrypted on this device in the local database — never in a .env
+          file.
+        </p>
+        <div class="sp-input-row">
+          <input
+            id="widget-url-input"
+            type="password"
+            placeholder="https://botrix.live/widgets/chat/?bid=..."
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Widget URL"
+          />
+          <button id="btn-toggle-url" type="button" class="sp-link" title="Show or hide the URL">
+            Show
+          </button>
+        </div>
+        <div id="settings-error" class="sp-error" role="alert" hidden></div>
+        <div class="sp-actions">
+          <button id="btn-clear-widget" type="button" class="sp-btn sp-btn-ghost">Clear</button>
+          <span class="sp-spacer"></span>
+          <button id="btn-cancel-settings" type="button" class="sp-btn sp-btn-ghost">Cancel</button>
+          <button id="btn-save-widget" type="button" class="sp-btn sp-btn-primary">Save</button>
+        </div>
+      </div>
       <div id="chat-frame-wrap">
-        <iframe id="chat-frame" title="Multistream chat" allowtransparency="true"></iframe>
+        <iframe
+          id="chat-frame"
+          title="Multistream chat"
+          allowtransparency="true"
+          referrerpolicy="no-referrer"
+        ></iframe>
       </div>
     </div>
     <script type="module" src="/src/chat.js"></script>

@@ -13,7 +13,6 @@
 export function setupOverlay({
   getCharacterRect,
   overEditUI,
-  onCycleModel,
   onPoke,
   onDoubleTap,
   onScale,
@@ -75,15 +74,6 @@ export function setupOverlay({
     return x >= r.left - 4 && x <= r.right + 4 && y >= r.top - 4 && y <= r.bottom + 4;
   }
 
-  // The emote quick-panel: while open it is part of the interactive
-  // surface (hovering it must not flip the window back to click-through).
-  function overEmotePanel(x, y) {
-    const panel = document.getElementById('emote-panel');
-    if (!panel || !panel.classList.contains('open')) return false;
-    const r = panel.getBoundingClientRect();
-    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-  }
-
   function overCharacter(x, y) {
     const r = getCharacterRect();
     return Boolean(r && x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height);
@@ -102,7 +92,6 @@ export function setupOverlay({
     return (
       overCharacter(x, y) ||
       overControls(x, y) ||
-      overEmotePanel(x, y) ||
       overResizeBorder(x, y) ||
       overEditUI(x, y)
     );
@@ -126,11 +115,16 @@ export function setupOverlay({
     else if (controlsVisible) scheduleControlsHide();
   });
 
+  // DOM targets inside the toolbar must never be treated as clicks/drags on
+  // the character.
+  const isUiTarget = (target) =>
+    target instanceof Element && Boolean(target.closest('#controls'));
+
   // Right-click the character (or anywhere while an edit mode is on) to
   // toggle the toolbar.
   window.addEventListener('contextmenu', (e) => {
     e.preventDefault();
-    if (e.target instanceof Element && e.target.closest('#controls')) return;
+    if (isUiTarget(e.target)) return;
     if (!overCharacter(e.clientX, e.clientY) && !overEditUI(e.clientX, e.clientY)) return;
     if (controlsVisible) {
       cancelControlsHide();
@@ -142,7 +136,7 @@ export function setupOverlay({
 
   window.addEventListener('pointerdown', (e) => {
     if (ignoring || e.button !== 0) return;
-    if (e.target instanceof Element && e.target.closest('#controls')) return;
+    if (isUiTarget(e.target)) return;
     // An edit mode owns the pointer inside the window (move/resize).
     if (overEditUI(e.clientX, e.clientY)) return;
     if (!overCharacter(e.clientX, e.clientY)) return;
@@ -197,7 +191,7 @@ export function setupOverlay({
   window.addEventListener('blur', endDrag);
 
   // A drag ends with a click (and a fast second drag with a dblclick), which
-  // would unintentionally cycle the model — swallow those synthetic events.
+  // would otherwise register as a poke — swallow those synthetic events.
   const suppressPostDragEvents = (e) => {
     if (performance.now() - lastDragEndAt >= POST_DRAG_SUPPRESS_MS) return;
     e.stopImmediatePropagation();
@@ -208,20 +202,17 @@ export function setupOverlay({
 
   window.addEventListener('dblclick', (e) => {
     if (ignoring) return;
-    if (e.target instanceof Element && e.target.closest('#controls')) return;
+    if (isUiTarget(e.target)) return;
     if (overEditUI(e.clientX, e.clientY)) return;
     if (overCharacter(e.clientX, e.clientY)) {
-      // Double-tap first plays her delighted smile+shake reaction; the
-      // model still cycles (existing behavior) right after.
       onDoubleTap?.();
-      onCycleModel();
     }
   });
 
   // A plain click (no drag) on the character is a poke — she reacts.
   window.addEventListener('click', (e) => {
     if (ignoring) return;
-    if (e.target instanceof Element && e.target.closest('#controls')) return;
+    if (isUiTarget(e.target)) return;
     if (overEditUI(e.clientX, e.clientY)) return;
     if (!overCharacter(e.clientX, e.clientY)) return;
     onPoke();
@@ -241,7 +232,6 @@ export function setupOverlay({
     const open = await api.toggleChat();
     chatBtn.classList.toggle('active', open);
   });
-  document.getElementById('btn-model').addEventListener('click', onCycleModel);
   document.getElementById('btn-bigger').addEventListener('click', () => onScale(1.15));
   document.getElementById('btn-smaller').addEventListener('click', () => onScale(1 / 1.15));
   document.getElementById('btn-close').addEventListener('click', () => api.close());

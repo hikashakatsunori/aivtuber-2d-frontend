@@ -8,8 +8,19 @@ contextBridge.exposeInMainWorld('chatPanel', {
   /** Close the chat panel window. */
   close: () => ipcRenderer.send('chat:close'),
 
-  /** The BotRix multistream widget URL to embed (from BOTRIX_WIDGET_URL). */
+  /** The BotRix multistream widget URL to embed (decrypted from SQLite). */
   getWidgetUrl: () => ipcRenderer.invoke('chat:get-widget-url'),
+
+  /** Validate + save (or clear, with an empty string) the widget URL.
+   * Resolves to { ok: true, url } or { ok: false, error }. */
+  setWidgetUrl: (url) => ipcRenderer.invoke('chat:set-widget-url', url),
+
+  /** Main process asks the panel to open the widget settings sheet. */
+  onOpenSettings: (cb) => {
+    const listener = () => cb();
+    ipcRenderer.on('chat:open-settings', listener);
+    return () => ipcRenderer.removeListener('chat:open-settings', listener);
+  },
 
   /** Viewer counts: { total, twitch, youtube, kick } pushed every ~30s. */
   onViewers: (cb) => {

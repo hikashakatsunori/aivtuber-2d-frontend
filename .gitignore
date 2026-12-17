@@ -1,8 +1,8 @@
 node_modules/
 dist/
 *.log
-# BotRix widget URL (session id) lives here — never commit it
-.env
+# Local Live2D models are not distributed with the repo
+character_models/
 
 # OS junk
 .DS_Store

@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self' vtuber-model: data: blob:; img-src 'self' vtuber-model: data: blob:; connect-src 'self' vtuber-model: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+      content="default-src 'self' vtuber-model: data: blob:; img-src 'self' vtuber-model: data: blob:; connect-src 'self' vtuber-model: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'"
     />
     <title>Companion</title>
   </head>
@@ -15,13 +15,6 @@
       <button id="btn-pin" class="active" title="Pin on top of everything" aria-label="Pin on top">
         <span class="icon icon-on"><i data-lucide="pin"></i></span>
         <span class="icon icon-off"><i data-lucide="pin-off"></i></span>
-      </button>
-      <button
-        id="btn-model"
-        title="Switch character (or double-click her)"
-        aria-label="Switch character"
-      >
-        <span class="icon"><i data-lucide="refresh-cw"></i></span>
       </button>
       <button id="btn-bigger" title="Bigger" aria-label="Bigger">
         <span class="icon"><i data-lucide="plus"></i></span>
@@ -59,25 +52,9 @@
       >
         <span class="icon"><i data-lucide="message-circle-heart"></i></span>
       </button>
-      <button
-        id="btn-emote"
-        title="Faces and moves: expressions + gestures"
-        aria-label="Faces and moves"
-      >
-        <span class="icon"><i data-lucide="smile"></i></span>
-      </button>
       <button id="btn-close" title="Exit (close the app)" aria-label="Exit">
         <span class="icon"><i data-lucide="x"></i></span>
       </button>
-    </div>
-
-    <div id="emote-panel" role="menu" aria-label="Faces and moves">
-      <!-- Populated at runtime: two sections, plain-text buttons whose
-           tooltips are the exact action names (see main.js). -->
-      <div class="ep-section-label">Faces</div>
-      <div class="ep-faces"></div>
-      <div class="ep-section-label">Moves</div>
-      <div class="ep-moves"></div>
     </div>
 
     <div id="container-edit" class="hidden">

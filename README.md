@@ -7,8 +7,10 @@ multistream chat overlay powered by the official **BotRix** widget
 
 The companion sits on top of everything, is click-through everywhere except
 the character herself, breathes and sways with procedural idle physics,
-reacts to pokes and pats, plays authored animations, and can be dragged,
-scaled and pinned anywhere on your screen.
+reacts to pokes and pats, plays the model's own authored motions, and can be
+dragged, scaled and pinned anywhere on your screen. It is set up for
+**Hiyori** (`Hiyori/Hiyori.model3.json`) with her full authored Idle motion
+set and `TapBody` reaction.
 
 ## Features
 
@@ -17,20 +19,23 @@ scaled and pinned anywhere on your screen.
   on empty space fall through to whatever app is underneath.
 - 🌸 **Live2D Cubism 4 rendering** via [pixi-live2d-display](https://github.com/guansss/pixi-live2d-display)
   on PixiJS 6, with full SDK physics (hair, ribbons, clothes) kept live.
-- 🎬 **Procedural idle system** — a hand-authored IdleDriver blends breathing,
-  blinking, glances, weight shifts and ambient sway on top of physics, with
-  true crossfades so animation hand-offs never snap.
-- 🕺 **Choreography engine** — keyframed secondary-motion chains (skirt sway,
-  hair follow-through, ear physics) authored per model via `choreo-config.json`.
-- ✋ **Interactions** — poke/pat reactions, expressions (smile, angry, love,
-  sleepy, …), custom motions (nod-yes, shake-no, look-back).
+- 🎬 **Procedural idle + authored motions** — the IdleDriver adds breathing,
+  blinking, head/eye cursor tracking and poke reactions on top of the model's
+  own live SDK physics and animation pipeline. Hiyori's 9 authored Idle
+  motions play continuously, and her `TapBody` motion fires on click/poke.
+- ✋ **Interactions** — Hiyori's own `TapBody` motion fires on click/poke with a
+  crossfaded transition, double-tap plays her giggle reaction, drag to move,
+  toolbar scaling.
 - 🛠️ **Edit mode** — drag, resize and reposition the companion with on-screen
   handles; position survives restarts.
 - 💬 **Multistream chat panel** — embeds the official BotRix widget page
   (the exact one OBS loads), aggregating **Twitch + YouTube + Kick chat**,
-  with per-platform viewer counts polled from BotRix's REST API.
-- 🧷 **Tray menu** — pin/unpin, switch model, toggle chat, quit; the overlay
-  survives renderer crashes (auto-reload) and logs errors to `error.log`.
+  with per-platform viewer counts polled from BotRix's REST API. The widget
+  URL is configured in the panel's settings sheet and stored encrypted in a
+  local SQLite database (OS keystore), not in a `.env` file.
+- 🧷 **Tray menu** — pin/unpin, track mouse, edit modes, chat widget settings,
+  quit; the overlay survives renderer crashes (auto-reload) and logs errors to
+  `error.log`.
 - 🔒 **CSP-locked renderer** — `script-src 'self'`, no remote code; model files
   are served through a custom `vtuber-model://` protocol in dev *and* packaged
   builds, with fuzzy path resolution for archives with mojibake filenames.
@@ -39,11 +44,11 @@ scaled and pinned anywhere on your screen.
 
 | Piece | What it does |
 | --- | --- |
-| `electron/main.js` | Main process: overlay window, tray, click-through IPC, `vtuber-model://` protocol, viewer-count polling, `.env` reading |
-| `src/main.js` | Renderer entry: PixiJS stage, Live2D model attach, controls toolbar |
-| `src/idle.js` | IdleDriver — procedural idle/blinks/glances with crossfade blending |
-| `src/choreo.js` | ChoreoEngine — keyframed animation authoring & playback |
-| `src/secondary.js` | Secondary layer — additive physics-driven secondary motion chains |
+| `electron/main.js` | Main process: overlay window, tray, click-through IPC, `vtuber-model://` protocol, viewer-count polling, chat panel settings |
+| `electron/db.js` | SQLite persistence (`app_state` + OS-keystore-encrypted `secrets`) via built-in `node:sqlite` |
+| `electron/widget-url.js` | Widget URL validation / bid extraction / legacy `.env` parsing helpers |
+| `src/main.js` | Renderer entry: PixiJS stage, Hiyori Live2D model attach, controls toolbar |
+| `src/idle.js` | IdleDriver — procedural breathing/blinks/cursor tracking/poke reactions layered over authored motions |
 | `src/overlay.js` | Overlay UX: hit-testing, pokes, hover states |
 | `src/edit-mode.js` | Move/scale edit mode with resize handles |
 | `chat.html` + `src/chat.js` | Multistream chat panel (BotRix widget + viewer pills) |
@@ -53,7 +58,8 @@ scaled and pinned anywhere on your screen.
 
 ### Prerequisites
 
-- [Node.js](https://nodejs.org) 18+ (Vite 7 requires 18/20+)
+- [Node.js](https://nodejs.org) 22.12+ (Vite 7 requires 20.19+/22.12+;
+  `npm test` uses Node's built-in `node:sqlite`)
 - A **Live2D Cubism 4 model** you have the rights to use (see below)
 
 ### Install
@@ -64,38 +70,42 @@ cd aivtuber-2d-frontend
 npm install
 ```
 
-### Add a Live2D model
+### Add the Live2D model
 
 Models are **not** bundled with this repo — Live2D models are copyrighted by
-their creators/riggers, so ship your own. The app loads every model it finds
-under a **sibling folder** of the repo:
+their creators/riggers, so ship your own. The app targets Hiyori at
+`character_models/Hiyori/Hiyori.model3.json` **inside the project root** (if
+Hiyori is absent it falls back to the first `.model3.json` found):
 
 ```
-parent-dir/
-├── aivtuber-2d-frontend/     ← this repo
-└── character_models/
-    └── your-model/
-        ├── your-model.model3.json
-        ├── your-model.moc3
-        ├── your-model.physics3.json
-        ├── textures/
-        ├── motions/
-        └── expressions/
+aivtuber-2d-frontend/         ← this repo (project root)
+├── character_models/
+│   └── Hiyori/
+│       ├── Hiyori.model3.json
+│       ├── Hiyori.moc3
+│       ├── Hiyori.physics3.json
+│       ├── Hiyori.pose3.json
+│       ├── Hiyori.2048/
+│       ├── motions/
+│       └── ...
+├── electron/
+├── src/
+└── ...
 ```
 
-Free models to test with: [Live2D sample data](https://www.live2d.com/en/learn/sample/),
-or any Cubism 4 rig you own. Optional per-model tuning files
-(`choreo-config.json`, `model-dump.json`) are auto-detected when present.
+Hiyori comes from the official [Live2D sample data](https://www.live2d.com/en/learn/sample/);
+grab the Cubism 4 sample there (or use any Cubism 4 rig you own under the
+`Hiyori/` folder).
 
 ### Optional: multistream chat panel
 
-```bash
-cp .env.example .env
-# then edit .env and paste your widget URL from https://botrix.live
-```
-
-`BOTRIX_WIDGET_URL` is the exact browser-source URL BotRix gives you; it is
-kept in `.env` (gitignored) because its `bid` is a private session id.
+Open the chat panel from the character toolbar (or tray → **Chat widget
+settings…**), paste your widget URL from <https://botrix.live> (sign in →
+Widgets → copy the widget URL) into the settings sheet and press **Save**.
+The URL contains a private session id (`bid`); it is validated and stored
+encrypted in the local SQLite database (see Privacy & security below), so
+there is no `.env` file to manage. The panel saves the URL on this device and
+reuses it on future launches.
 
 ### Run
 
@@ -113,12 +123,28 @@ npm run build  # vite build only (dist/renderer)
 | `npm run build` | Production build to `dist/renderer` |
 | `npm start` | Build then launch via `electron/launch.js` |
 | `npm run lint` | ESLint |
+| `npm test` | Unit tests (Node test runner) |
 | `npm run format` | Prettier write |
 
 ## Privacy & security notes
 
-- `.env` (BotRix widget URL / session id) is **gitignored — never commit it**.
-- The renderer runs under a strict CSP; all model I/O goes through the
+- Preferences and configuration live in a local SQLite database at
+  `app.getPath('userData')/aivtuber.db`
+  (`%APPDATA%\vtuber-frontend-live2d\aivtuber.db` on Windows). The BotRix
+  widget URL / private `bid` is encrypted at rest with Electron `safeStorage`
+  (DPAPI on Windows, Keychain on macOS, libsecret on Linux) before it is
+  written; only ciphertext is stored in the `secrets` table. If OS encryption
+  is unavailable, the app refuses to store the secret rather than falling
+  back to plaintext.
+- Chat messages are **never** stored by this app — they exist only inside the
+  embedded widget iframe while the panel is open.
+- On first launch after upgrading, a legacy `.env` (`BOTRIX_WIDGET_URL`) and
+  the old `overlay-state.json` are imported into the database once; the env
+  file is removed after the encrypted import succeeds and the JSON file is
+  renamed to `overlay-state.json.migrated`. The `.env` config system is no
+  longer read at runtime.
+- The renderer runs under a strict CSP (`script-src 'self'`, sandboxed
+  renderer, popups/navigation denied); all model I/O goes through the
   `vtuber-model://` protocol, not arbitrary `file://` access.
 - Unexpected main-process errors are appended to `error.log` under the
   Electron `userData` directory for post-mortem debugging.
