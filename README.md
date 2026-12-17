@@ -6,11 +6,11 @@ multistream chat overlay powered by the official **BotRix** widget
 (Twitch / YouTube / Kick in one panel, with live viewer counts).
 
 The companion sits on top of everything, is click-through everywhere except
-the character herself, breathes and sways with procedural idle physics,
-reacts to pokes and pats, plays the model's own authored motions, and can be
-dragged, scaled and pinned anywhere on your screen. It is set up for
-**Hiyori** (`Hiyori/Hiyori.model3.json`) with her full authored Idle motion
-set and `TapBody` reaction.
+the character herself, breathes naturally with the Cubism framework runtime,
+tracks the cursor with her eyes/head, plays Hiyori's own authored motions,
+and can be dragged, scaled and pinned anywhere on your screen. It is set up
+for **Hiyori** (`Hiyori/Hiyori.model3.json`) with her full authored Idle
+motion set and `TapBody` reaction.
 
 ## Features
 
@@ -19,13 +19,16 @@ set and `TapBody` reaction.
   on empty space fall through to whatever app is underneath.
 - 🌸 **Live2D Cubism 4 rendering** via [pixi-live2d-display](https://github.com/guansss/pixi-live2d-display)
   on PixiJS 6, with full SDK physics (hair, ribbons, clothes) kept live.
-- 🎬 **Procedural idle + authored motions** — the IdleDriver adds breathing,
-  blinking, head/eye cursor tracking and poke reactions on top of the model's
-  own live SDK physics and animation pipeline. Hiyori's 9 authored Idle
-  motions play continuously, and her `TapBody` motion fires on click/poke.
-- ✋ **Interactions** — Hiyori's own `TapBody` motion fires on click/poke with a
-  crossfaded transition, double-tap plays her giggle reaction, drag to move,
-  toolbar scaling.
+- 🎬 **Smooth authored-motion idle** — only the model's own motions are used.
+  All of Hiyori's Idle motions play in shuffled cycles at a calm 0.85× pace,
+  each fading into the next with long overlapping crossfades (short clips are
+  spaced apart by long ones so the idle never feels hurried). Her `TapBody`
+  reaction blends in/out on click. The Cubism framework provides natural
+  breathing, and cursor tracking uses the built-in smoothed `FocusController`
+  look system.
+- ✋ **Interactions** — click/poke triggers Hiyori's own `TapBody` reaction
+  with a crossfade (rapid clicks retrigger smoothly), drag to move, toolbar
+  scaling.
 - 🛠️ **Edit mode** — drag, resize and reposition the companion with on-screen
   handles; position survives restarts.
 - 💬 **Multistream chat panel** — embeds the official BotRix widget page
@@ -48,7 +51,7 @@ set and `TapBody` reaction.
 | `electron/db.js` | SQLite persistence (`app_state` + OS-keystore-encrypted `secrets`) via built-in `node:sqlite` |
 | `electron/widget-url.js` | Widget URL validation / bid extraction / legacy `.env` parsing helpers |
 | `src/main.js` | Renderer entry: PixiJS stage, Hiyori Live2D model attach, controls toolbar |
-| `src/idle.js` | IdleDriver — procedural breathing/blinks/cursor tracking/poke reactions layered over authored motions |
+| `src/motion-director.js` | MotionDirector — continuous crossfaded idle playlist of all authored Idle motions plus the layered TapBody reaction |
 | `src/overlay.js` | Overlay UX: hit-testing, pokes, hover states |
 | `src/edit-mode.js` | Move/scale edit mode with resize handles |
 | `chat.html` + `src/chat.js` | Multistream chat panel (BotRix widget + viewer pills) |

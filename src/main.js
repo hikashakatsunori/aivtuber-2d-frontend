@@ -19,7 +19,7 @@ import {
   PersonStanding,
   MessageCircleHeart,
 } from 'lucide';
-import { IdleDriver } from './idle.js';
+import { MotionDirector } from './motion-director.js';
 import { setupOverlay } from './overlay.js';
 import { setupEditMode } from './edit-mode.js';
 
@@ -98,7 +98,7 @@ const state = {
   model: null, // Live2DModel instance
   rig: null, // Container carrying the fitted position/scale
   unitBounds: null, // model bounds at unit scale (measured once per load)
-  idle: null, // IdleDriver
+  director: null, // MotionDirector (smooth authored-motion mixer)
   scaleMul: 1,
   trackMouse: true, // whether the gaze follows the global cursor
   charRect: null, // screen-space character rect for hit-testing (per frame)
@@ -303,26 +303,8 @@ function fitModel() {
 
   // Window px → screen position. The rig origin is the feet anchor; the
   // model is anchored bottom-center inside it (applyRestTransform), so the
-  // rig position IS the feet position in screen px. The fitted feet Y is
-  // remembered so the render loop can re-apply the idle driver's whole-body
-  // vertical offset (the hop) from the anchor instead of accumulating it.
+  // rig position IS the feet position in screen px.
   rig.position.set(feetPx, feetPy);
-  lastFitGeometry.feetX = feetPx;
-  lastFitGeometry.feetY = feetPy;
-
-  // Feed the idle driver the eye-line estimate (its resting gaze spots
-  // center on it so the head sits LEVEL).
-  updateEyeScreen();
-}
-
-/** Approximate screen position of the eyes (window px): her height minus a
- * fraction off the top for the head. Live2D rigs have no eye bones to query;
- * ~88% up her body is a stable estimate for the eye line across models. */
-function updateEyeScreen() {
-  if (!state.idle || !state.unitBounds || !state.rig) return;
-  const eyeFrac = 0.88; // fraction of her height where the eyes sit
-  const screenY = state.rig.position.y - state.unitBounds.height * state.rig.scale.y * eyeFrac;
-  state.idle.setEyeScreen(state.rig.position.x, screenY);
 }
 
 /* ------------------------------------------------------------- hit-test --- */
@@ -376,7 +358,6 @@ async function buildModel(url, rel) {
     // motions and tap reactions never wait on a network load.
     motionPreload: 'ALL',
   });
-  patchMotionManager(model);
   configureIdleMotionGroup(model, rel);
   const im = model.internalModel;
   if (im && !im.physics) {
@@ -402,24 +383,9 @@ async function buildModel(url, rel) {
       console.warn(`[physics] ${rel}: fallback load failed:`, err?.message ?? err);
     }
   }
-  return model;
-}
-
-/** pixi-live2d-display 0.4.0 calls `queueManager.stopAllMotions()` inside
- * `_startMotion`, which kills the outgoing motion instantly before the new
- * one starts — so the SDK's built-in fade-out/fade-in crossfade never runs
- * and motion changes snap/cut. The queue manager's own `startMotion()` already
- * marks all existing entries for fade-out (`setFadeOut`); removing the
- * stopAllMotions call restores the real Cubism crossfade between motions
- * (Idle -> Idle and Idle <-> TapBody). */
-function patchMotionManager(model) {
-  const mm = model.internalModel?.motionManager;
-  if (!mm || mm.__vtuberFadePatched) return;
-  mm.__vtuberFadePatched = true;
-  mm._startMotion = function (motion, onFinish) {
-    motion.setFinishedMotionHandler(onFinish);
-    return this.queueManager.startMotion(motion, false, performance.now());
-  };
+  const director = new MotionDirector(model);
+  await director.init();
+  return { model, director };
 }
 
 /** Resolve the model's idle motion group case-insensitively ("Idle" is the
@@ -454,21 +420,18 @@ function configureIdleMotionGroup(model, rel) {
   );
 }
 
-/** Attach the Live2D model to the stage and create its idle driver. */
-function attachModel(model, rel) {
+/** Attach the Live2D model to the stage and start its motion director. */
+function attachModel(model, director, rel) {
   // The rig carries the fitted position/scale; the model inside it is
   // anchored at her feet — whole-body idle animations (sways, rises) pivot
   // the rig transform around that anchor.
   state.rig = stage;
   state.model = model;
+  state.director = director;
   state.unitBounds = null;
   applyRestTransform();
   state.rig.addChild(model);
   fitModel();
-
-  state.idle = new IdleDriver(model);
-  state.idle.setTrackMouse(state.trackMouse);
-  fitModel(); // pick up the eye-screen estimate now that the driver exists
 
   // If the bounds weren't measurable yet, keep retrying the fit over the
   // next frames until the measurement lands, so she never stays
@@ -500,8 +463,8 @@ function attachModel(model, rel) {
 async function loadModel(url, rel) {
   console.log(`[vtuber] loading model: ${rel}`);
   try {
-    const model = await buildModel(url, rel);
-    attachModel(model, rel);
+    const { model, director } = await buildModel(url, rel);
+    attachModel(model, director, rel);
   } catch (err) {
     console.error('[vtuber] failed to load model:', err);
   }
@@ -509,16 +472,25 @@ async function loadModel(url, rel) {
 
 /* ------------------------------------------------------- overlay wiring --- */
 
-// Two gaze feeds, each on its lowest-latency path:
-//  - IN-WINDOW: this mousemove listener feeds the driver directly — no
-//    IPC hop, no polling.
+// Gaze tracking uses the model's built-in Cubism FocusController (the same
+// smoothed look controller the official viewer uses). Two feeds, each on its
+// lowest-latency path:
+//  - IN-WINDOW: the renderer's own mousemove listener — no IPC hop.
 //  - OUT-OF-WINDOW: the main process streams the global cursor
-//    (window-relative) over IPC; the driver ignores the stream while
-//    mouse tracking is off.
+//    (window-relative) over IPC.
+function setLookTarget(x, y) {
+  const im = state.model?.internalModel;
+  if (!im?.focusController || !state.trackMouse) return;
+  const w = window.innerWidth || 1;
+  const h = window.innerHeight || 1;
+  const nx = Math.max(-1, Math.min(1, (x / w) * 2 - 1));
+  const ny = Math.max(-1, Math.min(1, 1 - (y / h) * 2));
+  im.focusController.focus(nx, ny);
+}
 window.addEventListener('mousemove', (e) => {
-  state.idle?.setPointer(e.clientX, e.clientY);
+  setLookTarget(e.clientX, e.clientY);
 });
-window.overlay.onCursor(({ x, y }) => state.idle?.setPointer(x, y));
+window.overlay.onCursor(({ x, y }) => setLookTarget(x, y));
 
 // Container/character edit modes. The window itself is the container:
 // 'container' mode resizes/moves the actual window (bounds go to the main
@@ -556,13 +528,11 @@ const editUI = setupEditMode({
 /* ---------------------------------------------------------- render loop --- */
 
 let lastNow = performance.now();
-// The single ticker drives everything: idle driver → model update → render.
-// autoUpdate=false on the model means the driver's parameter writes land in
-// one deterministic order before the model's internal update runs, and
-// Pixi's own render-on-tick is replaced by our explicit render() so nothing
-// is drawn twice per frame. NOTE: TickerPlugin adds its render listener with
-// the Application as context — remove() must pass the same context to match
-// (fn-only removal silently fails and every frame would render twice).
+// The single ticker drives everything: model update → render. autoUpdate=false
+// on the model means Pixi's own render-on-tick is replaced by our explicit
+// render() so nothing is drawn twice per frame. NOTE: TickerPlugin adds its
+// render listener with the Application as context — remove() must pass the
+// same context to match (fn-only removal silently fails).
 app.ticker.remove(app.render, app);
 app.ticker.add(() => {
   const now = performance.now();
@@ -590,24 +560,12 @@ app.ticker.add(() => {
       editUI.refresh();
     }
 
-    // Cursor tracking: normalized target update runs every frame regardless
-    // of model state so the smoothed value keeps easing toward the pointer.
-    state.idle?.applyFrame(delta);
-
     if (state.model) {
       // NOTE: Live2DModel.update() expects MILLISECONDS (the framework's own
-      // ticker feeds it deltaMS). Passing seconds made physics run 1000× too
-      // slow — every hair/cloth sway chain was effectively frozen.
+      // ticker feeds it deltaMS). The internal model update — motion mixing,
+      // focus/look, breath, physics and pose — runs during the app.render()
+      // below in the standard Cubism pipeline order.
       state.model.update(delta * 1000);
-      // Whole-body offset (breathing bob and poke hop rise/dip): re-applied
-      // from the fitted feet anchor every frame so it never accumulates or
-      // fights the fit clamps (dy+ = up on screen).
-      if (lastFitGeometry) {
-        state.rig.position.set(
-          lastFitGeometry.feetX,
-          lastFitGeometry.feetY - (state.idle?.poseDy || 0),
-        );
-      }
     }
   } catch (err) {
     // One bad frame must not kill the always-on loop: log it (throttled)
@@ -640,7 +598,7 @@ document.addEventListener('visibilitychange', () => {
 window.overlay.onStateChanged(({ trackMouse, editMode }) => {
   if (typeof trackMouse === 'boolean') {
     state.trackMouse = trackMouse;
-    state.idle?.setTrackMouse(trackMouse);
+    if (!trackMouse) state.model?.internalModel?.focusController?.focus(0, 0);
   }
   if (typeof editMode === 'string') editUI.setMode(editMode);
 });
@@ -649,19 +607,10 @@ setupOverlay({
   getCharacterRect: () => state.charRect,
   overEditUI: (x, y) => editUI.isOver(x, y),
   onPoke: () => {
-    // Prefer the model's own authored tap reaction (Hiyori's TapBody): it
-    // crossfades in over the current Idle motion. Re-triggering mid-TapBody
-    // restarts it with a crossfade so rapid clicks always feel responsive.
-    // Models without a TapBody group fall back to the procedural poke.
-    const mm = state.model?.internalModel?.motionManager;
-    if (state.model && mm?.definitions?.TapBody?.length) {
-      if (mm.state.currentGroup === 'TapBody') mm.state.complete();
-      Promise.resolve(state.model.motion('TapBody', 0, 2)).catch(() => {});
-    } else {
-      state.idle?.poke();
-    }
+    // Hiyori's authored TapBody reaction is blended in over the continuous
+    // idle stream; repeated clicks crossfade a fresh TapBody in smoothly.
+    state.director?.triggerTap();
   },
-  onDoubleTap: () => state.idle?.dblGiggle(),
   onScale: (factor) => {
     state.scaleMul = Math.min(2.5, Math.max(0.4, state.scaleMul * factor));
     fitModel();

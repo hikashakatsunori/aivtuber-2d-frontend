@@ -10,13 +10,7 @@
  * resized by dragging its edges.
  */
 
-export function setupOverlay({
-  getCharacterRect,
-  overEditUI,
-  onPoke,
-  onDoubleTap,
-  onScale,
-}) {
+export function setupOverlay({ getCharacterRect, overEditUI, onPoke, onScale }) {
   const api = window.overlay;
   const controlsEl = document.getElementById('controls');
   const pinBtn = document.getElementById('btn-pin');
@@ -190,7 +184,7 @@ export function setupOverlay({
   window.addEventListener('pointercancel', endDrag);
   window.addEventListener('blur', endDrag);
 
-  // A drag ends with a click (and a fast second drag with a dblclick), which
+  // A drag ends with a click (a fast second drag with a dblclick), which
   // would otherwise register as a poke — swallow those synthetic events.
   const suppressPostDragEvents = (e) => {
     if (performance.now() - lastDragEndAt >= POST_DRAG_SUPPRESS_MS) return;
@@ -199,15 +193,6 @@ export function setupOverlay({
   };
   window.addEventListener('click', suppressPostDragEvents, true);
   window.addEventListener('dblclick', suppressPostDragEvents, true);
-
-  window.addEventListener('dblclick', (e) => {
-    if (ignoring) return;
-    if (isUiTarget(e.target)) return;
-    if (overEditUI(e.clientX, e.clientY)) return;
-    if (overCharacter(e.clientX, e.clientY)) {
-      onDoubleTap?.();
-    }
-  });
 
   // A plain click (no drag) on the character is a poke — she reacts.
   window.addEventListener('click', (e) => {
