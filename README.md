@@ -68,17 +68,16 @@ motion set and `TapBody` reaction.
 ### Install
 
 ```bash
-git clone https://github.com/biswas445/aivtuber-2d-frontend.git
+git clone https://github.com/hikashakatsunori/aivtuber-2d-frontend.git
 cd aivtuber-2d-frontend
 npm install
 ```
 
-### Add the Live2D model
+### Live2D model
 
-Models are **not** bundled with this repo — Live2D models are copyrighted by
-their creators/riggers, so ship your own. The app targets Hiyori at
-`character_models/Hiyori/Hiyori.model3.json` **inside the project root** (if
-Hiyori is absent it falls back to the first `.model3.json` found):
+The repo includes the Hiyori model at
+`character_models/Hiyori/Hiyori.model3.json` inside the project root (if
+Hiyori is absent the app falls back to the first `.model3.json` found):
 
 ```
 aivtuber-2d-frontend/         ← this repo (project root)
@@ -96,9 +95,9 @@ aivtuber-2d-frontend/         ← this repo (project root)
 └── ...
 ```
 
-Hiyori comes from the official [Live2D sample data](https://www.live2d.com/en/learn/sample/);
-grab the Cubism 4 sample there (or use any Cubism 4 rig you own under the
-`Hiyori/` folder).
+Hiyori comes from the official [Live2D sample data](https://www.live2d.com/en/learn/sample/)
+(use it under the Live2D license, or replace the `Hiyori/` folder with any
+Cubism 4 rig you own).
 
 ### Optional: multistream chat panel
 
